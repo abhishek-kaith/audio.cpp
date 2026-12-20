@@ -1,0 +1,138 @@
+# Each week, upstream's newest main with Sonora's commits on top: rebases `sonora` onto upstream main as the branch
+# `sonora-next` (force-pushed; nothing else is written), builds it like sonora-release.yml, and publishes a prerelease
+# `next-<upstream short sha>` only when both builds pass. It never touches `sonora` or the `sonora-*` releases: Sonora
+# moves its pin only after checking a build on a real machine. A conflict fails the run before anything is pushed.
+#
+# Pushing a branch whose workflow files changed needs more than this workflow's own token can do, so its pushes use
+# the fork's deploy key, kept in the secret SONORA_NEXT_DEPLOY_KEY.
+name: Sonora next
+
+on:
+  schedule:
+    - cron: '23 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build and publish again even if this upstream commit with these Sonora commits has a prerelease
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sonora-next
+
+env:
+  UPSTREAM: https://github.com/0xShug0/audio.cpp
+  # Prereleases kept; older `next-*` ones are deleted.
+  KEEP: 4
+
+jobs:
+  rebase:
+    name: Rebase onto upstream main
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.rebase.outputs.sha }}
+      name: ${{ steps.rebase.outputs.name }}
+      build: ${{ steps.rebase.outputs.build }}
+      sonora: ${{ steps.rebase.outputs.sonora }}
+    steps:
+      - name: Check the deploy key
+        env:
+          KEY: ${{ secrets.SONORA_NEXT_DEPLOY_KEY }}
+        run: |
+          [ -n "$KEY" ] || { echo "::error::The secret SONORA_NEXT_DEPLOY_KEY (a deploy key with write access) is missing"; exit 1; }
+
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: sonora
+          fetch-depth: 0
+          ssh-key: ${{ secrets.SONORA_NEXT_DEPLOY_KEY }}
+
+      - id: rebase
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch -q "$UPSTREAM" main
+          upstream=$(git rev-parse FETCH_HEAD)
+          sonora=$(git rev-parse HEAD)
+          name="next-${upstream::7}"
+          echo "Sonora's commits on upstream main:"
+          git log --oneline "$upstream..$sonora"
+          git checkout -q -B sonora-next
+          # Commits upstream has taken already are dropped; a conflict stops here.
+          git rebase "$upstream"
+          sha=$(git rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "sonora=$sonora" >> "$GITHUB_OUTPUT"
+          body=$(gh release view "$name" --json body --jq .body 2> /dev/null || true)
+          if [ "$FORCE" != true ] && [[ "$body" == *"sonora $sonora"* ]]; then
+            echo "$name has a prerelease of these commits already"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            git push --force origin HEAD:refs/heads/sonora-next
+          fi
+
+  build:
+    needs: rebase
+    if: needs.rebase.outputs.build == 'true'
+    uses: ./.github/workflows/sonora-build.yml
+    with:
+      ref: ${{ needs.rebase.outputs.sha }}
+      name: ${{ needs.rebase.outputs.name }}
+
+  publish:
+    name: Publish the prerelease
+    needs: [rebase, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.rebase.outputs.name }}
+      SHA: ${{ needs.rebase.outputs.sha }}
+      UPSTREAM_SHA: ${{ needs.build.outputs.upstream }}
+      SONORA_SHA: ${{ needs.rebase.outputs.sonora }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.rebase.outputs.sha }}
+          fetch-depth: 1
+          ssh-key: ${{ secrets.SONORA_NEXT_DEPLOY_KEY }}
+
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: audiocpp-${{ needs.rebase.outputs.name }}-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/dist
+
+      - name: Publish
+        run: |
+          cd "$RUNNER_TEMP/dist"
+          sha256sum -c *.sha256
+          cuda=$(tar -xzOf "audiocpp-$TAG-linux-x64-cuda12.8.tar.gz" "audiocpp-$TAG-linux-x64-cuda12.8/BUILD")
+          cat > notes.md <<EOF
+          Not checked on a machine: upstream audio.cpp main at \`$UPSTREAM_SHA\` with Sonora's commits rebased on top (sonora $SONORA_SHA), built from \`$SHA\` on the \`sonora-next\` branch. Sonora pins only a \`sonora-*\` release.
+
+          Archives as in the \`sonora-*\` releases: \`audiocpp-$TAG-linux-x64-cuda12.8.tar.gz\` (CUDA 12.8, compute 7.5, 8.6, 8.9) and \`audiocpp-$TAG-linux-x64-cpu.tar.gz\`, each with its \`.sha256\`.
+
+          Shared libraries the CUDA server loads: $(sed -n 's/^needs=//p' <<< "$cuda").
+          EOF
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release delete "$TAG" --yes --cleanup-tag
+          fi
+          git -C "$GITHUB_WORKSPACE" push --force origin "$SHA:refs/tags/$TAG"
+          gh release create "$TAG" --verify-tag --prerelease --title "$TAG" --notes-file notes.md *.tar.gz *.sha256
+          # Only older `next-*` prereleases go; `sonora-*` releases are never touched.
+          gh release list --limit 200 --json tagName,isPrerelease,createdAt \
+            --jq '[.[] | select(.isPrerelease and (.tagName | startswith("next-")))] | sort_by(.createdAt) | reverse | .[(env.KEEP | tonumber):][] | .tagName' |
+            while read -r old; do
+              [ "$old" = "$TAG" ] || gh release delete "$old" --yes --cleanup-tag
+            done
