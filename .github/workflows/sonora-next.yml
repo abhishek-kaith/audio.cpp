@@ -3,8 +3,10 @@
 # `next-<upstream short sha>` only when both builds pass. It never touches `sonora` or the `sonora-*` releases: Sonora
 # moves its pin only after checking a build on a real machine. A conflict fails the run before anything is pushed.
 #
-# Pushing a branch whose workflow files changed needs more than this workflow's own token can do, so its pushes use
-# the fork's deploy key, kept in the secret SONORA_NEXT_DEPLOY_KEY.
+# GitHub refuses this workflow's own token a push or a release whose workflow files differ from the default branch's
+# (`sonora`), so `sonora-next` keeps `sonora`'s .github/workflows/ in place of upstream's (which the fork doesn't run).
+# If a push is refused anyway, put a deploy key with write access in the secret SONORA_NEXT_DEPLOY_KEY: when it is set,
+# the pushes use it.
 name: Sonora next
 
 on:
@@ -32,18 +34,14 @@ jobs:
   rebase:
     name: Rebase onto upstream main
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       sha: ${{ steps.rebase.outputs.sha }}
       name: ${{ steps.rebase.outputs.name }}
       build: ${{ steps.rebase.outputs.build }}
       sonora: ${{ steps.rebase.outputs.sonora }}
     steps:
-      - name: Check the deploy key
-        env:
-          KEY: ${{ secrets.SONORA_NEXT_DEPLOY_KEY }}
-        run: |
-          [ -n "$KEY" ] || { echo "::error::The secret SONORA_NEXT_DEPLOY_KEY (a deploy key with write access) is missing"; exit 1; }
-
       - uses: actions/checkout@v7.0.1
         with:
           ref: sonora
@@ -66,6 +64,9 @@ jobs:
           git checkout -q -B sonora-next
           # Commits upstream has taken already are dropped; a conflict stops here.
           git rebase "$upstream"
+          git rm -r -q .github/workflows
+          git checkout "$sonora" -- .github/workflows
+          git diff --cached --quiet || git commit -q -m "Keep the sonora branch's workflows"
           sha=$(git rev-parse HEAD)
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "name=$name" >> "$GITHUB_OUTPUT"
@@ -101,12 +102,6 @@ jobs:
       UPSTREAM_SHA: ${{ needs.build.outputs.upstream }}
       SONORA_SHA: ${{ needs.rebase.outputs.sonora }}
     steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          ref: ${{ needs.rebase.outputs.sha }}
-          fetch-depth: 1
-          ssh-key: ${{ secrets.SONORA_NEXT_DEPLOY_KEY }}
-
       - uses: actions/download-artifact@v8.0.2
         with:
           pattern: audiocpp-${{ needs.rebase.outputs.name }}-*
@@ -128,8 +123,7 @@ jobs:
           if gh release view "$TAG" > /dev/null 2>&1; then
             gh release delete "$TAG" --yes --cleanup-tag
           fi
-          git -C "$GITHUB_WORKSPACE" push --force origin "$SHA:refs/tags/$TAG"
-          gh release create "$TAG" --verify-tag --prerelease --title "$TAG" --notes-file notes.md *.tar.gz *.sha256
+          gh release create "$TAG" --target "$SHA" --prerelease --title "$TAG" --notes-file notes.md *.tar.gz *.sha256
           # Only older `next-*` prereleases go; `sonora-*` releases are never touched.
           gh release list --limit 200 --json tagName,isPrerelease,createdAt \
             --jq '[.[] | select(.isPrerelease and (.tagName | startswith("next-")))] | sort_by(.createdAt) | reverse | .[(env.KEEP | tonumber):][] | .tagName' |
