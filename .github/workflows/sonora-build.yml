@@ -1,0 +1,170 @@
+# Builds audio.cpp for Sonora's machines: a Linux x64 CUDA 12.8 build and a CPU-only one, each the server, CLI and
+# GGUF converter with model_specs/, packed as a tar.gz with its SHA-256 and uploaded as a workflow artifact named after
+# the archive. Called by sonora-release.yml (the builds Sonora pins) and sonora-next.yml (upstream main with Sonora's
+# commits on top).
+name: Sonora build
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit, branch or tag to build
+        type: string
+        required: true
+      name:
+        description: Goes in the archives' names, e.g. the release tag
+        type: string
+        required: true
+    outputs:
+      sha:
+        description: The commit built
+        value: ${{ jobs.source.outputs.sha }}
+      upstream:
+        description: Where it leaves upstream's main (the merge base)
+        value: ${{ jobs.source.outputs.upstream }}
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM: 0xShug0/audio.cpp
+  # Only the families Sonora's model cards name and those tried for it: all of them take far longer to build.
+  MODELS: qwen3_asr;nemotron_3_diar;stable_audio;fish_audio;breeze_tts;voxcpm2;omnivoice;fish_drama3;ace_step;sam_audio;beat_this;ced;voice_isolator;dbs;demucs;lfm_d1_omni;dots_tts;seed_vc;magenta_realtime_2;cohere_asr2;mms_forced_aligner;sidon
+
+jobs:
+  source:
+    name: Source
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.describe.outputs.sha }}
+      upstream: ${{ steps.describe.outputs.upstream }}
+    steps:
+      - id: describe
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ inputs.ref }}
+        run: |
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$REF" --jq .sha)
+          upstream=$(gh api "repos/$UPSTREAM/compare/main...${GITHUB_REPOSITORY_OWNER}:${GITHUB_REPOSITORY#*/}:$sha" \
+            --jq .merge_base_commit.sha || true)
+          [[ "$upstream" =~ ^[0-9a-f]{40}$ ]] || upstream=unknown
+          echo "$REF is $sha; upstream main at $upstream"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Linux x64 ${{ matrix.variant }}
+    needs: source
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # NVIDIA's CUDA 12.8 image on Ubuntu 22.04 is the machines' own image, so its libraries match theirs; for the
+          # T4, the 30-series and the L4 (compute 7.5, 8.6, 8.9).
+          - variant: cuda12.8
+            image: nvidia/cuda:12.8.1-devel-ubuntu22.04
+            ccache_size: 3G
+          # For machines without an NVIDIA card; Ubuntu 22.04 too, so it runs on as old a glibc as the CUDA build.
+          - variant: cpu
+            image: ubuntu:22.04
+            ccache_size: 1G
+    container:
+      image: ${{ matrix.image }}
+      # The runner's own big folders, to delete if the disk runs short.
+      volumes:
+        - /usr/share/dotnet:/host/dotnet
+        - /usr/local/lib/android:/host/android
+        - /opt/ghc:/host/ghc
+    defaults:
+      run:
+        shell: bash
+    env:
+      VARIANT: ${{ matrix.variant }}
+      NAME: ${{ inputs.name }}
+      ARCHIVE: audiocpp-${{ inputs.name }}-linux-x64-${{ matrix.variant }}
+      CCACHE_DIR: /ccache
+      CCACHE_MAXSIZE: ${{ matrix.ccache_size }}
+      CCACHE_COMPILERCHECK: content
+    steps:
+      - name: Free disk space
+        run: |
+          df -h /
+          if [ "$(df --output=avail -k / | tail -1)" -lt $((25 * 1024 * 1024)) ]; then
+            rm -rf /host/dotnet/* /host/android/* /host/ghc/*
+            df -h /
+          fi
+
+      - name: Install build tools
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq cmake ninja-build ccache git g++ libssl-dev ca-certificates > /dev/null
+          git config --global --add safe.directory '*'
+
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: /ccache
+          key: sonora-ccache-${{ matrix.variant }}-${{ needs.source.outputs.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            sonora-ccache-${{ matrix.variant }}-${{ needs.source.outputs.sha }}-
+            sonora-ccache-${{ matrix.variant }}-
+
+      - name: Build
+        id: build
+        run: |
+          if [ "$VARIANT" = cpu ]; then
+            backend=(-DENGINE_ENABLE_CUDA=OFF)
+          else
+            backend=(-DENGINE_ENABLE_CUDA=ON '-DCMAKE_CUDA_ARCHITECTURES=75;86;89' -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache)
+          fi
+          ccache -z > /dev/null
+          # Generic x86 CPU code: the release's native CPU code stops on some CPUs (an illegal instruction).
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DAUDIOCPP_VERSION="$NAME" \
+            -DAUDIOCPP_MODEL_SET=custom "-DAUDIOCPP_MODELS=$MODELS" "${backend[@]}" \
+            -DGGML_NATIVE=OFF -DENGINE_ENABLE_NATIVE_CPU=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build --target audiocpp_server audiocpp_cli audiocpp_gguf --parallel "$(nproc)"
+          ccache -s
+
+      - name: Package
+        env:
+          SHA: ${{ needs.source.outputs.sha }}
+          UPSTREAM_SHA: ${{ needs.source.outputs.upstream }}
+        run: |
+          mkdir -p "dist/$ARCHIVE"
+          cp build/bin/audiocpp_server build/bin/audiocpp_cli build/bin/audiocpp_gguf LICENSE "dist/$ARCHIVE/"
+          cp -r model_specs "dist/$ARCHIVE/"
+          needs=$(readelf -d build/bin/audiocpp_server | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p' | tr '\n' ' ')
+          printf 'commit=%s\nupstream=%s\nname=%s\nvariant=%s\nmodels=%s\nneeds=%s\n' \
+            "$SHA" "$UPSTREAM_SHA" "$NAME" "$VARIANT" "$MODELS" "${needs% }" > "dist/$ARCHIVE/BUILD"
+          cat "dist/$ARCHIVE/BUILD"
+          ldd build/bin/audiocpp_server || true
+          tar -C dist -czf "dist/$ARCHIVE.tar.gz" "$ARCHIVE"
+          (cd dist && sha256sum "$ARCHIVE.tar.gz" > "$ARCHIVE.tar.gz.sha256")
+          ls -l dist
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: ${{ env.ARCHIVE }}
+          path: |
+            dist/${{ env.ARCHIVE }}.tar.gz
+            dist/${{ env.ARCHIVE }}.tar.gz.sha256
+          retention-days: 30
+          compression-level: 0
+          if-no-files-found: error
+
+      # Kept even when the build fails, so a retry starts from what was compiled.
+      - name: Save ccache
+        if: always() && steps.build.outcome != 'skipped'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: /ccache
+          key: sonora-ccache-${{ matrix.variant }}-${{ needs.source.outputs.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
