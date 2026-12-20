@@ -1,0 +1,105 @@
+# The audio.cpp builds Sonora pins: a tag `sonora-<upstream short sha>-<n>` builds its commit and publishes a release
+# with both archives. Run by hand, it builds the branch it is run on and keeps the archives as workflow artifacts, or
+# publishes a release too when asked (with the tag to make at that commit).
+name: Sonora release
+
+on:
+  push:
+    tags:
+      - sonora-*
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Publish a GitHub release too
+        type: boolean
+        default: false
+      tag:
+        description: The release's tag (needed to publish), e.g. sonora-<upstream short sha>-<n>; made at this commit if new
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sonora-release-${{ github.ref }}-${{ inputs.tag }}
+
+jobs:
+  name:
+    name: Name
+    runs-on: ubuntu-latest
+    outputs:
+      name: ${{ steps.name.outputs.name }}
+    steps:
+      - id: name
+        env:
+          RELEASE: ${{ inputs.release }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            name=$GITHUB_REF_NAME
+          elif [ -n "$TAG" ]; then
+            name=$TAG
+          elif [ "$RELEASE" = true ]; then
+            echo "::error::A release needs a tag: give one in the tag input"
+            exit 1
+          else
+            name="${GITHUB_REF_NAME//\//-}-${GITHUB_SHA::7}"
+          fi
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: name
+    uses: ./.github/workflows/sonora-build.yml
+    with:
+      ref: ${{ github.sha }}
+      name: ${{ needs.name.outputs.name }}
+
+  publish:
+    name: Publish
+    needs: [name, build]
+    if: github.ref_type == 'tag' || inputs.release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.name.outputs.name }}
+      SHA: ${{ needs.build.outputs.sha }}
+      UPSTREAM_SHA: ${{ needs.build.outputs.upstream }}
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: audiocpp-${{ needs.name.outputs.name }}-*
+          merge-multiple: true
+          path: dist
+
+      - name: Publish the release
+        run: |
+          cd dist
+          sha256sum -c *.sha256
+          cuda=$(tar -xzOf "audiocpp-$TAG-linux-x64-cuda12.8.tar.gz" "audiocpp-$TAG-linux-x64-cuda12.8/BUILD")
+          cpu=$(tar -xzOf "audiocpp-$TAG-linux-x64-cpu.tar.gz" "audiocpp-$TAG-linux-x64-cpu/BUILD")
+          models=$(sed -n 's/^models=//p' <<< "$cuda" | sed 's/;/, /g')
+          cat > notes.md <<EOF
+          audio.cpp for Sonora's machines, built by GitHub Actions from \`$SHA\`: upstream [$UPSTREAM]($GITHUB_SERVER_URL/0xShug0/audio.cpp) main at \`$UPSTREAM_SHA\` with Sonora's commits from the \`sonora\` branch.
+
+          - \`audiocpp-$TAG-linux-x64-cuda12.8.tar.gz\`: CUDA 12.8 for compute 7.5, 8.6 and 8.9 (T4, 30-series, L4), built in \`nvidia/cuda:12.8.1-devel-ubuntu22.04\`.
+          - \`audiocpp-$TAG-linux-x64-cpu.tar.gz\`: CPU only, built in \`ubuntu:22.04\`.
+
+          Each holds \`audiocpp_server\`, \`audiocpp_cli\`, \`audiocpp_gguf\`, \`model_specs/\` and \`BUILD\` (what it was built from) in one folder; its \`.sha256\` checks it (\`sha256sum -c\`). CPU code is generic x86-64 with AVX2, FMA and F16C.
+
+          Model families: $models.
+
+          Shared libraries the CUDA server loads: $(sed -n 's/^needs=//p' <<< "$cuda").
+          The CPU server: $(sed -n 's/^needs=//p' <<< "$cpu").
+          EOF
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" --clobber *.tar.gz *.sha256
+            gh release edit "$TAG" --notes-file notes.md
+          else
+            gh release create "$TAG" --target "$SHA" --title "$TAG" --notes-file notes.md *.tar.gz *.sha256
+          fi
+        env:
+          UPSTREAM: 0xShug0/audio.cpp
