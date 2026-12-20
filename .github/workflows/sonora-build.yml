@@ -29,7 +29,7 @@ permissions:
 env:
   UPSTREAM: 0xShug0/audio.cpp
   # Only the families Sonora's model cards name and those tried for it: all of them take far longer to build.
-  MODELS: qwen3_asr;nemotron_3_diar;stable_audio;fish_audio;breeze_tts;voxcpm2;omnivoice;fish_drama3;ace_step;sam_audio;beat_this;ced;voice_isolator;dbs;demucs;lfm_d1_omni;dots_tts;seed_vc;magenta_realtime_2;cohere_asr2;mms_forced_aligner;sidon
+  MODELS: qwen3_asr;nemotron_3_diar;stable_audio;fish_audio;breeze_tts;voxcpm2;omnivoice;fish_drama3;ace_step;sam_audio;beat_this;ced;voice_isolator;dbs;demucs;lfm_d1_omni;dots_tts;seed_vc;magenta_realtime_2;cohere_asr2;mms_forced_aligner;sidon;crisperwhisper;sense_asr
 
 jobs:
   source:
