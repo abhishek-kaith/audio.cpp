@@ -1,6 +1,7 @@
 # The audio.cpp builds Sonora pins: a tag `sonora-<upstream short sha>-<n>` builds its commit and publishes a release
 # with both archives. Run by hand, it builds the branch it is run on and keeps the archives as workflow artifacts, or
-# publishes a release too when asked (with the tag to make at that commit).
+# publishes a release too when asked (with the tag to make at that commit). Tag the head of `sonora`: GitHub refuses
+# this workflow's token a new release on a commit whose workflow files differ from the default branch's.
 name: Sonora release
 
 on:
