@@ -8,6 +8,7 @@
 #include "engine/models/breeze_tts/text_encoder.h"
 #include "engine/models/breeze_tts/tokenizer_text.h"
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -53,6 +54,9 @@ struct BreezePerfOptions {
     bool batched_cfg = false;
 };
 
+// gpu_layers keeps that many backbone layers on the execution device; the
+// layers before them keep their weights and K/V cache in host memory and run on
+// the CPU. Unset (or at least the layer count) keeps every layer on the device.
 class BreezeGeneratorRuntime {
 public:
     BreezeGeneratorRuntime(
@@ -63,7 +67,8 @@ public:
         engine::assets::TensorStorageType storage_type,
         engine::core::AttentionPreference attention_preference = engine::core::AttentionPreference::Auto,
         Bf16ActivationMode bf16_activations = Bf16ActivationMode::Auto,
-        BreezePerfOptions perf = {});
+        BreezePerfOptions perf = {},
+        std::optional<int64_t> gpu_layers = std::nullopt);
     ~BreezeGeneratorRuntime();
 
     engine::runtime::AudioBuffer generate(

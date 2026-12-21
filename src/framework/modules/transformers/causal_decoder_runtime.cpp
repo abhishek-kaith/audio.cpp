@@ -7,6 +7,7 @@
 #include "engine/framework/modules/lookup_modules.h"
 #include "engine/framework/modules/primitive_modules.h"
 
+#include <ggml-alloc.h>
 #include <ggml-backend.h>
 #include <ggml.h>
 
@@ -16,6 +17,7 @@
 #include <memory>
 #include <stdexcept>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 
 namespace engine::modules {
@@ -57,7 +59,132 @@ void validate_runtime_config(const CausalDecoderRuntimeConfig & config) {
     if (config.sliding_window < 0) {
         throw std::runtime_error("QwenCausalDecodeRuntime sliding_window must be non-negative");
     }
+    if (config.host_layers < 0 || config.host_layers > config.decoder.stack.layers) {
+        throw std::runtime_error("CausalDecoderRuntime host_layers must be between 0 and the layer count");
+    }
+    if (config.host_layers > 0) {
+        if (!core::is_host_backend(config.host_backend)) {
+            throw std::runtime_error("CausalDecoderRuntime host layers require a CPU host_backend");
+        }
+        if (config.batched_attention_alignment > 0 || config.reuse_batched_decode_scratch) {
+            throw std::runtime_error(
+                "CausalDecoderRuntime host layers do not support bounded batched attention or shared decode scratch");
+        }
+    }
 }
+
+struct SchedulerDeleter {
+    void operator()(ggml_backend_sched_t sched) const noexcept {
+        ggml_backend_sched_free(sched);
+    }
+};
+
+struct BufferDeleter {
+    void operator()(ggml_backend_buffer_t buffer) const noexcept {
+        ggml_backend_buffer_free(buffer);
+    }
+};
+
+using BufferPtr = std::unique_ptr<ggml_backend_buffer, BufferDeleter>;
+
+BufferPtr allocate_fixed_tensors(ggml_backend_buffer_type_t type, const std::vector<ggml_tensor *> & tensors) {
+    if (tensors.empty()) {
+        return nullptr;
+    }
+    const size_t alignment = ggml_backend_buft_get_alignment(type);
+    size_t bytes = alignment;
+    for (const ggml_tensor * tensor : tensors) {
+        bytes += GGML_PAD(ggml_backend_buft_get_alloc_size(type, tensor), alignment);
+    }
+    BufferPtr buffer(ggml_backend_buft_alloc_buffer(type, bytes));
+    if (buffer == nullptr) {
+        throw std::runtime_error("failed to allocate CausalDecoderRuntime fixed tensors");
+    }
+    ggml_tallocr allocator = ggml_tallocr_new(buffer.get());
+    for (ggml_tensor * tensor : tensors) {
+        if (ggml_tallocr_alloc(&allocator, tensor) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("failed to place a CausalDecoderRuntime fixed tensor");
+        }
+    }
+    return buffer;
+}
+
+// Room for every tensor the graph touches; ggml sizes several of the
+// scheduler's arrays from this, so the 65536-node graph capacity would cost
+// gigabytes of address space per scheduler.
+size_t scheduler_graph_size(ggml_cgraph * graph) {
+    std::unordered_set<const ggml_tensor *> tensors;
+    const auto insert = [&tensors](const ggml_tensor * tensor) {
+        if (tensor != nullptr) {
+            tensors.insert(tensor);
+            if (tensor->view_src != nullptr) {
+                tensors.insert(tensor->view_src);
+            }
+        }
+    };
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        const ggml_tensor * node = ggml_graph_node(graph, i);
+        insert(node);
+        for (const ggml_tensor * source : node->src) {
+            insert(source);
+        }
+    }
+    return std::max<size_t>(GGML_DEFAULT_GRAPH_SIZE, 2 * tensors.size());
+}
+
+// A graph whose host layers run on the CPU. The tensors the runtime writes or
+// reads between computes (inputs, outputs, K/V caches) get fixed storage: the
+// host layers' caches in host memory, the rest on the execution backend. The
+// scheduler allocates everything else once and runs each op where its weights
+// are. The graph is split exactly once: ggml rewrites node sources to its own
+// copies when it splits, so splitting it again would read freed copies.
+class SplitGraph {
+public:
+    SplitGraph(
+        const std::string & trace_name,
+        ggml_backend_t backend,
+        ggml_backend_t host_backend,
+        int threads,
+        ggml_context * context,
+        ggml_cgraph * graph,
+        const std::vector<const ggml_tensor *> & host_tensors,
+        bool offload_batches)
+        : host_backend_(host_backend), threads_(threads) {
+        std::vector<ggml_tensor *> fixed;
+        std::vector<ggml_tensor *> host_fixed;
+        for (ggml_tensor * tensor = ggml_get_first_tensor(context); tensor != nullptr;
+             tensor = ggml_get_next_tensor(context, tensor)) {
+            if (tensor->op != GGML_OP_NONE || tensor->view_src != nullptr || tensor->data != nullptr) {
+                continue;
+            }
+            const bool host = std::find(host_tensors.begin(), host_tensors.end(), tensor) != host_tensors.end();
+            (host ? host_fixed : fixed).push_back(tensor);
+        }
+        fixed_ = allocate_fixed_tensors(ggml_backend_get_default_buffer_type(backend), fixed);
+        host_fixed_ = allocate_fixed_tensors(ggml_backend_get_default_buffer_type(host_backend), host_fixed);
+        ggml_backend_t backends[] = {backend, host_backend};
+        // With offload_batches, ops of 32 or more rows on host weights run on
+        // the device, which copies those weights over first (prefill).
+        sched_.reset(ggml_backend_sched_new(backends, nullptr, 2, scheduler_graph_size(graph), false, offload_batches));
+        if (sched_ == nullptr || !ggml_backend_sched_alloc_graph(sched_.get(), graph)) {
+            throw std::runtime_error("failed to schedule a CausalDecoderRuntime graph across backends");
+        }
+        debug::trace_log_scalar(trace_name + ".host_layers.splits",
+            static_cast<int64_t>(ggml_backend_sched_get_n_splits(sched_.get())));
+    }
+
+    ggml_status compute(ggml_cgraph * graph) const {
+        core::set_backend_threads(host_backend_, threads_);
+        return ggml_backend_sched_graph_compute(sched_.get(), graph);
+    }
+
+private:
+    ggml_backend_t host_backend_ = nullptr;
+    int threads_ = 1;
+    BufferPtr fixed_;
+    BufferPtr host_fixed_;
+    std::unique_ptr<ggml_backend_sched, SchedulerDeleter> sched_;
+};
 
 core::TensorValue token_embedding_input(
     core::ModuleBuildContext & ctx,
@@ -527,12 +654,44 @@ public:
         release_runtime_graphs();
     }
 
+    bool split_layers() const noexcept {
+        return config_.host_layers > 0;
+    }
+
+    std::unique_ptr<SplitGraph> make_split_graph(
+        ggml_context * context,
+        ggml_cgraph * graph,
+        bool offload_batches,
+        const std::vector<const ggml_tensor *> & host_tensors = {}) const {
+        return std::make_unique<SplitGraph>(
+            config_.trace_name, backend_, config_.host_backend, threads_, context, graph, host_tensors, offload_batches);
+    }
+
+    template <typename Cache>
+    std::vector<const ggml_tensor *> host_cache_tensors(const Cache & cache) const {
+        std::vector<const ggml_tensor *> out;
+        for (int64_t layer = 0; layer < config_.host_layers; ++layer) {
+            out.push_back(cache.key_tensor(static_cast<size_t>(layer)).tensor);
+            out.push_back(cache.value_tensor(static_cast<size_t>(layer)).tensor);
+        }
+        return out;
+    }
+
+    ggml_status compute_graph(ggml_cgraph * graph, const SplitGraph * split) const {
+        if (split != nullptr) {
+            return split->compute(graph);
+        }
+        core::set_backend_threads(backend_, threads_);
+        return core::compute_backend_graph(backend_, graph);
+    }
+
     struct CacheLanePrefillGraph {
         Impl & owner;
         int64_t steps;
         bool embedding_input;
         std::unique_ptr<ggml_context, GgmlContextDeleter> context;
         std::unique_ptr<ggml_gallocr, decltype(&ggml_gallocr_free)> allocator{nullptr, ggml_gallocr_free};
+        std::unique_ptr<SplitGraph> split;
         ggml_cgraph * graph = nullptr;
         ggml_tensor * input = nullptr;
         ggml_tensor * positions = nullptr;
@@ -592,9 +751,13 @@ public:
                 ggml_set_output(hidden);
                 ggml_build_forward_expand(graph, hidden);
             }
-            allocator.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(owner.backend_)));
-            if (!allocator || !ggml_gallocr_alloc_graph(allocator.get(), graph)) {
-                throw std::runtime_error("failed to allocate cache-lane prefill graph");
+            if (owner.split_layers()) {
+                split = owner.make_split_graph(context.get(), graph, true);
+            } else {
+                allocator.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(owner.backend_)));
+                if (!allocator || !ggml_gallocr_alloc_graph(allocator.get(), graph)) {
+                    throw std::runtime_error("failed to allocate cache-lane prefill graph");
+                }
             }
             position_values = decoder_position_ids(steps);
             mask_values = prefill_attention_mask_values(owner.config_, 1, steps);
@@ -611,8 +774,7 @@ public:
             ggml_backend_tensor_set(positions, position_values.data(), 0, position_values.size() * sizeof(int32_t));
             ggml_backend_tensor_set(mask, mask_values.data(), 0, mask_values.size() * sizeof(ggml_fp16_t));
             if (readback_ids) upload_logits_readback_token_ids(readback_ids, owner.config_);
-            core::set_backend_threads(owner.backend_, owner.threads_);
-            if (core::compute_backend_graph(owner.backend_, graph) != GGML_STATUS_SUCCESS) {
+            if (owner.compute_graph(graph, split.get()) != GGML_STATUS_SUCCESS) {
                 throw std::runtime_error("cache-lane prefill graph compute failed");
             }
             CausalDecoderStepResult result;
@@ -919,8 +1081,7 @@ public:
             ggml_backend_tensor_set(block_positions_, positions.data(), 0, positions.size() * sizeof(int32_t));
             ggml_backend_tensor_set(block_mask_, mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
             ggml_backend_tensor_set(block_last_, &last, 0, sizeof(last));
-            core::set_backend_threads(backend_, threads_);
-            if (core::compute_backend_graph(backend_, block_graph_) != GGML_STATUS_SUCCESS) {
+            if (compute_graph(block_graph_, block_split_.get()) != GGML_STATUS_SUCCESS) {
                 throw std::runtime_error("Qwen chunked prefill compute failed");
             }
             decode_cache_.advance_after_direct_append(count);
@@ -1207,11 +1368,15 @@ private:
         if (prefill_hidden_ != nullptr) {
             ggml_build_forward_expand(prefill_graph_, prefill_hidden_);
         }
-        prefill_gallocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
-        if (prefill_gallocr_ == nullptr ||
-            !ggml_gallocr_reserve(prefill_gallocr_, prefill_graph_) ||
-            !ggml_gallocr_alloc_graph(prefill_gallocr_, prefill_graph_)) {
-            throw std::runtime_error("failed to allocate QwenCausalDecodeRuntime prefill graph");
+        if (split_layers()) {
+            prefill_split_ = make_split_graph(prefill_ctx_.get(), prefill_graph_, true);
+        } else {
+            prefill_gallocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
+            if (prefill_gallocr_ == nullptr ||
+                !ggml_gallocr_reserve(prefill_gallocr_, prefill_graph_) ||
+                !ggml_gallocr_alloc_graph(prefill_gallocr_, prefill_graph_)) {
+                throw std::runtime_error("failed to allocate QwenCausalDecodeRuntime prefill graph");
+            }
         }
         prefill_positions_values_ = decoder_position_ids(steps);
         ggml_backend_tensor_set(
@@ -1258,8 +1423,7 @@ private:
         if (prefill_logits_readback_token_ids_ != nullptr) {
             upload_logits_readback_token_ids(prefill_logits_readback_token_ids_, config_);
         }
-        core::set_backend_threads(backend_, threads_);
-        const ggml_status status = core::compute_backend_graph(backend_, prefill_graph_);
+        const ggml_status status = compute_graph(prefill_graph_, prefill_split_.get());
         ggml_backend_synchronize(backend_);
         if (status != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("QwenCausalDecodeRuntime prefill graph compute failed");
@@ -1308,8 +1472,7 @@ private:
         if (prefill_logits_readback_token_ids_ != nullptr) {
             upload_logits_readback_token_ids(prefill_logits_readback_token_ids_, config_);
         }
-        core::set_backend_threads(backend_, threads_);
-        const ggml_status status = core::compute_backend_graph(backend_, prefill_graph_);
+        const ggml_status status = compute_graph(prefill_graph_, prefill_split_.get());
         ggml_backend_synchronize(backend_);
         if (status != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("QwenCausalDecodeRuntime prefill graph compute failed");
@@ -1442,11 +1605,15 @@ private:
         if (batched_prefill_hidden_ != nullptr) {
             ggml_build_forward_expand(batched_prefill_graph_, batched_prefill_hidden_);
         }
-        batched_prefill_gallocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
-        if (batched_prefill_gallocr_ == nullptr ||
-            !ggml_gallocr_reserve(batched_prefill_gallocr_, batched_prefill_graph_) ||
-            !ggml_gallocr_alloc_graph(batched_prefill_gallocr_, batched_prefill_graph_)) {
-            throw std::runtime_error("failed to allocate QwenCausalDecodeRuntime batched prefill graph");
+        if (split_layers()) {
+            batched_prefill_split_ = make_split_graph(batched_prefill_ctx_.get(), batched_prefill_graph_, true);
+        } else {
+            batched_prefill_gallocr_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
+            if (batched_prefill_gallocr_ == nullptr ||
+                !ggml_gallocr_reserve(batched_prefill_gallocr_, batched_prefill_graph_) ||
+                !ggml_gallocr_alloc_graph(batched_prefill_gallocr_, batched_prefill_graph_)) {
+                throw std::runtime_error("failed to allocate QwenCausalDecodeRuntime batched prefill graph");
+            }
         }
         batched_prefill_positions_values_ = decoder_position_ids(steps);
         ggml_backend_tensor_set(
@@ -1488,8 +1655,7 @@ private:
             upload_logits_readback_token_ids(
                 batched_prefill_logits_readback_token_ids_, config_);
         }
-        core::set_backend_threads(backend_, threads_);
-        const ggml_status status = core::compute_backend_graph(backend_, batched_prefill_graph_);
+        const ggml_status status = compute_graph(batched_prefill_graph_, batched_prefill_split_.get());
         ggml_backend_synchronize(backend_);
         if (status != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("QwenCausalDecodeRuntime batched prefill graph compute failed");
@@ -1629,9 +1795,13 @@ private:
         if (decode_hidden_ != nullptr) {
             ggml_build_forward_expand(decode_graph_, decode_hidden_);
         }
-        decode_buffer_ = ggml_backend_alloc_ctx_tensors(decode_ctx_.get(), backend_);
-        if (decode_buffer_ == nullptr) {
-            throw std::runtime_error("failed to allocate QwenCausalDecodeRuntime decode graph");
+        if (split_layers()) {
+            decode_split_ = make_split_graph(decode_ctx_.get(), decode_graph_, false, host_cache_tensors(decode_cache_));
+        } else {
+            decode_buffer_ = ggml_backend_alloc_ctx_tensors(decode_ctx_.get(), backend_);
+            if (decode_buffer_ == nullptr) {
+                throw std::runtime_error("failed to allocate QwenCausalDecodeRuntime decode graph");
+            }
         }
         if (decode_logits_readback_token_ids_ != nullptr) {
             upload_logits_readback_token_ids(decode_logits_readback_token_ids_, config_);
@@ -1800,6 +1970,9 @@ private:
                 !ggml_gallocr_alloc_graph(batched_decode_allocator_, allocation_graph)) {
                 throw std::runtime_error("failed to allocate batched decode graph scratch");
             }
+        } else if (split_layers()) {
+            batched_decode_split_ = make_split_graph(
+                batched_decode_ctx_.get(), batched_decode_graph_, false, host_cache_tensors(batched_decode_cache_));
         } else {
             batched_decode_buffer_ = ggml_backend_alloc_ctx_tensors(batched_decode_ctx_.get(), backend_);
             if (batched_decode_buffer_ == nullptr) {
@@ -1875,8 +2048,7 @@ private:
             decode_cache_.valid_steps(),
             cache_slot,
             position);
-        core::set_backend_threads(backend_, threads_);
-        const ggml_status status = core::compute_backend_graph(backend_, decode_graph_);
+        const ggml_status status = compute_graph(decode_graph_, decode_split_.get());
         ggml_backend_synchronize(backend_);
         if (status != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("QwenCausalDecodeRuntime decode graph compute failed");
@@ -1921,8 +2093,7 @@ private:
                 cache_slot,
                 position);
         }
-        core::set_backend_threads(backend_, threads_);
-        const ggml_status status = core::compute_backend_graph(backend_, decode_graph_);
+        const ggml_status status = compute_graph(decode_graph_, decode_split_.get());
         ggml_backend_synchronize(backend_);
         if (status != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("QwenCausalDecodeRuntime decode graph compute failed");
@@ -1999,7 +2170,6 @@ private:
             batched_decode_cache_slots_.data(),
             0,
             batched_decode_cache_slots_.size() * sizeof(int32_t));
-        core::set_backend_threads(backend_, threads_);
         auto * graph = batched_decode_graph_;
         auto * logits = batched_decode_logits_;
         auto * hidden = batched_decode_hidden_;
@@ -2017,7 +2187,8 @@ private:
             logits = active->logits;
             hidden = active->hidden;
         }
-        const ggml_status status = core::compute_backend_graph(backend_, graph);
+        // Bounded attention graphs never run with host layers (see validate_runtime_config).
+        const ggml_status status = compute_graph(graph, batched_decode_split_.get());
         ggml_backend_synchronize(backend_);
         if (status != GGML_STATUS_SUCCESS) {
             throw std::runtime_error("QwenCausalDecodeRuntime batched decode graph compute failed");
@@ -2053,6 +2224,7 @@ private:
             ggml_gallocr_free(prefill_gallocr_);
             prefill_gallocr_ = nullptr;
         }
+        prefill_split_.reset();
         prefill_ctx_.reset();
         prefill_input_ = nullptr;
         prefill_positions_ = nullptr;
@@ -2079,6 +2251,7 @@ private:
             ggml_gallocr_free(batched_prefill_gallocr_);
             batched_prefill_gallocr_ = nullptr;
         }
+        batched_prefill_split_.reset();
         batched_prefill_ctx_.reset();
         batched_prefill_input_ = nullptr;
         batched_prefill_positions_ = nullptr;
@@ -2154,9 +2327,13 @@ private:
             ggml_set_output(block_logits_);
             ggml_build_forward_expand(block_graph_, block_logits_);
         }
-        block_allocator_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
-        if (!ggml_gallocr_alloc_graph(block_allocator_, block_graph_)) {
-            throw std::runtime_error("Qwen chunked prefill graph allocation failed");
+        if (split_layers()) {
+            block_split_ = make_split_graph(block_ctx_.get(), block_graph_, true);
+        } else {
+            block_allocator_ = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend_));
+            if (!ggml_gallocr_alloc_graph(block_allocator_, block_graph_)) {
+                throw std::runtime_error("Qwen chunked prefill graph allocation failed");
+            }
         }
         block_steps_ = chunk;
         debug::timing_log_scalar(config_.trace_name + ".block_prefill.graph.build_ms",
@@ -2170,6 +2347,7 @@ private:
         }
         ggml_gallocr_free(block_allocator_);
         block_allocator_ = nullptr;
+        block_split_.reset();
         block_ctx_.reset();
         block_graph_ = nullptr;
         block_logits_ = block_hidden_ = nullptr;
@@ -2189,6 +2367,7 @@ private:
             ggml_backend_buffer_free(decode_buffer_);
             decode_buffer_ = nullptr;
         }
+        decode_split_.reset();
         decode_ctx_.reset();
         decode_input_ = nullptr;
         decode_positions_ = nullptr;
@@ -2219,6 +2398,7 @@ private:
             ggml_gallocr_free(batched_decode_allocator_);
             batched_decode_allocator_ = nullptr;
         }
+        batched_decode_split_.reset();
         batched_decode_ctx_.reset();
         batched_decode_input_ = nullptr;
         batched_decode_positions_ = nullptr;
@@ -2256,6 +2436,7 @@ private:
     std::vector<ggml_tensor *> prefill_values_;
     ggml_cgraph * prefill_graph_ = nullptr;
     ggml_gallocr_t prefill_gallocr_ = nullptr;
+    std::unique_ptr<SplitGraph> prefill_split_;
     // Host-side copies of the persistent graph inputs. The gallocr may reuse
     // their memory after the last read within one compute, so they must be
     // re-uploaded before every recompute of a cached prefill graph.
@@ -2276,6 +2457,7 @@ private:
     std::vector<ggml_tensor *> batched_prefill_values_;
     ggml_cgraph * batched_prefill_graph_ = nullptr;
     ggml_gallocr_t batched_prefill_gallocr_ = nullptr;
+    std::unique_ptr<SplitGraph> batched_prefill_split_;
     // Host-side copies, re-uploaded before every recompute (see prefill note).
     std::vector<int32_t> batched_prefill_positions_values_;
     std::vector<ggml_fp16_t> batched_prefill_attention_mask_values_;
@@ -2292,6 +2474,7 @@ private:
     ggml_tensor * block_hidden_ = nullptr;
     ggml_cgraph * block_graph_ = nullptr;
     ggml_gallocr_t block_allocator_ = nullptr;
+    std::unique_ptr<SplitGraph> block_split_;
     int64_t block_steps_ = 0;
     std::unique_ptr<ggml_context, GgmlContextDeleter> decode_ctx_;
     ggml_tensor * decode_input_ = nullptr;
@@ -2303,6 +2486,7 @@ private:
     ggml_tensor * decode_hidden_ = nullptr;
     ggml_cgraph * decode_graph_ = nullptr;
     ggml_backend_buffer_t decode_buffer_ = nullptr;
+    std::unique_ptr<SplitGraph> decode_split_;
     std::vector<ggml_fp16_t> decode_attention_mask_values_;
     runtime::TransformerKVCache decode_cache_;
     int64_t decode_cache_steps_ = 0;
@@ -2319,6 +2503,7 @@ private:
     ggml_cgraph * batched_decode_graph_ = nullptr;
     ggml_backend_buffer_t batched_decode_buffer_ = nullptr;
     ggml_gallocr_t batched_decode_allocator_ = nullptr;
+    std::unique_ptr<SplitGraph> batched_decode_split_;
     std::vector<ggml_fp16_t> batched_decode_attention_mask_values_;
     std::vector<int32_t> batched_decode_cache_slots_;
     std::vector<int32_t> batched_decode_positions_values_;

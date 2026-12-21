@@ -441,6 +441,8 @@ int32_t sample_logits(
 
 struct BreezeWeights {
     std::shared_ptr<core::BackendWeightStore> store;
+    // The backbone's host layers (CausalDecoderRuntimeConfig::host_layers).
+    std::shared_ptr<core::BackendWeightStore> host_store;
     modules::CausalDecoderRuntimeWeights backbone;
     modules::CausalDecoderRuntimeWeights depth;
     std::vector<float> audio_embedding;
@@ -450,6 +452,30 @@ struct BreezeWeights {
     modules::LinearWeights depth_projector;
     core::TensorValue depth_heads;
 };
+
+// Pinned memory when the device offers it: the CPU reads it at the same speed,
+// and prefill copies host-layer weights to the device faster from it.
+ggml_backend_buffer_type_t host_weight_buffer_type(ggml_backend_t device_backend, ggml_backend_t host_backend) {
+    ggml_backend_dev_t device = ggml_backend_get_device(device_backend);
+    ggml_backend_buffer_type_t pinned = device != nullptr ? ggml_backend_dev_host_buffer_type(device) : nullptr;
+    return pinned != nullptr ? pinned : ggml_backend_get_default_buffer_type(host_backend);
+}
+
+// The first layers go to the CPU: the step's input embedding comes from the
+// host and everything after the backbone runs on the device, so the hidden
+// state crosses over once per step.
+int64_t backbone_host_layers(
+    const BreezeTTSConfig & config,
+    const core::ExecutionContext & execution,
+    std::optional<int64_t> gpu_layers) {
+    if (gpu_layers.has_value() && *gpu_layers < 0) {
+        throw std::runtime_error("breeze_tts.gpu_layers must be non-negative");
+    }
+    if (!gpu_layers.has_value() || *gpu_layers >= config.layers || core::is_host_backend(execution.backend())) {
+        return 0;
+    }
+    return config.layers - *gpu_layers;
+}
 
 std::shared_ptr<const BreezeWeights> load_weights(
     const BreezeTTSAssets & assets,
@@ -463,19 +489,34 @@ std::shared_ptr<const BreezeWeights> load_weights(
         execution.backend_type(),
         "breeze_tts.generator.weights",
         weight_context_bytes);
+    const int64_t host_layers = backbone_runtime_config.host_layers;
+    if (host_layers > 0) {
+        // The device's backend type keeps the stored weight types identical to
+        // the device layers'.
+        out->host_store = std::make_shared<core::BackendWeightStore>(
+            backbone_runtime_config.host_backend,
+            execution.backend_type(),
+            "breeze_tts.generator.host_weights",
+            weight_context_bytes,
+            host_weight_buffer_type(execution.backend(), backbone_runtime_config.host_backend));
+    }
     const auto & source = *assets.weights;
     const auto & config = assets.config;
     std::optional<core::TensorValue> backbone_rope_factors;
+    std::optional<core::TensorValue> host_rope_factors;
     if (config.rope_scaling_enabled) {
-        backbone_rope_factors = out->store->make_f32(
-            core::TensorShape::from_dims({config.head_dim / 2}),
-            llama3_rope_factors(
-                config.head_dim,
-                config.rope_theta,
-                config.rope_scaling_factor,
-                config.rope_low_freq_factor,
-                config.rope_high_freq_factor,
-                config.rope_original_max_position_embeddings));
+        const auto factors = llama3_rope_factors(
+            config.head_dim,
+            config.rope_theta,
+            config.rope_scaling_factor,
+            config.rope_low_freq_factor,
+            config.rope_high_freq_factor,
+            config.rope_original_max_position_embeddings);
+        const auto shape = core::TensorShape::from_dims({config.head_dim / 2});
+        backbone_rope_factors = out->store->make_f32(shape, factors);
+        if (out->host_store) {
+            host_rope_factors = out->host_store->make_f32(shape, factors);
+        }
     }
     std::optional<core::TensorValue> depth_rope_factors;
     if (config.depth_rope_scaling_enabled) {
@@ -496,7 +537,10 @@ std::shared_ptr<const BreezeWeights> load_weights(
         {config.num_codebooks * config.vocab_size, config.hidden_size});
     out->backbone.stack.layers.reserve(static_cast<size_t>(config.layers));
     for (int64_t layer = 0; layer < config.layers; ++layer) {
-        out->backbone.stack.layers.push_back(load_backbone_layer(*out->store, source, config, storage_type, backbone_rope_factors, layer));
+        const bool host = layer < host_layers;
+        out->backbone.stack.layers.push_back(load_backbone_layer(
+            host ? *out->host_store : *out->store, source, config, storage_type,
+            host ? host_rope_factors : backbone_rope_factors, layer));
     }
     out->backbone.final_norm = binding::norm_weight_from_source(*out->store, source, "backbone_model.norm", config.hidden_size);
     out->backbone.lm_head = binding::linear_from_source(
@@ -548,6 +592,9 @@ std::shared_ptr<const BreezeWeights> load_weights(
         core::TensorShape::from_dims({config.num_codebooks - 1, config.vocab_size, config.depth_hidden_size}),
         transposed_depth_heads);
     out->store->upload();
+    if (out->host_store) {
+        out->host_store->upload();
+    }
     return out;
 }
 
@@ -1171,7 +1218,8 @@ struct BreezeGeneratorRuntime::Impl {
         assets::TensorStorageType storage_type,
         core::AttentionPreference attention_preference = core::AttentionPreference::Auto,
         Bf16ActivationMode bf16_activations = Bf16ActivationMode::Auto,
-        BreezePerfOptions perf = {})
+        BreezePerfOptions perf = {},
+        std::optional<int64_t> gpu_layers = std::nullopt)
         : assets(std::move(assets)),
           execution(execution),
           tokenizer(this->assets),
@@ -1203,6 +1251,15 @@ struct BreezeGeneratorRuntime::Impl {
         depth_runtime_config = depth_config(
             config, execution.backend_type(), graph_arena_bytes, allow_depth_flash, bf16_reference,
             perf_backend && perf.skip_cache_round);
+        const int64_t host_layers = backbone_host_layers(config, execution, gpu_layers);
+        if (host_layers > 0) {
+            core::BackendConfig host_config;
+            host_config.threads = execution.config().threads;
+            host_execution = std::make_unique<core::ExecutionContext>(host_config);
+            backbone_runtime_config.host_backend = host_execution->backend();
+            backbone_runtime_config.host_layers = host_layers;
+        }
+        engine::debug::trace_log_scalar("breeze_tts.backbone.host_layers", host_layers);
         weights = load_weights(*this->assets, execution, weight_context_bytes, storage_type, backbone_runtime_config);
         backbone_cond = std::make_unique<modules::CausalDecoderRuntime>(execution, backbone_runtime_config, weights->backbone);
         backbone_uncond = std::make_unique<modules::CausalDecoderRuntime>(execution, backbone_runtime_config, weights->backbone);
@@ -1994,6 +2051,9 @@ struct BreezeGeneratorRuntime::Impl {
     sampling::TorchCudaSamplingPolicy sampling_policy;
     modules::CausalDecoderRuntimeConfig backbone_runtime_config;
     modules::CausalDecoderRuntimeConfig depth_runtime_config;
+    // Runs the backbone's host layers; declared before the weights and
+    // runtimes that use its backend so it outlives them.
+    std::unique_ptr<core::ExecutionContext> host_execution;
     std::shared_ptr<const BreezeWeights> weights;
     std::unique_ptr<modules::CausalDecoderRuntime> backbone_cond;
     std::unique_ptr<modules::CausalDecoderRuntime> backbone_uncond;
@@ -2025,7 +2085,8 @@ BreezeGeneratorRuntime::BreezeGeneratorRuntime(
     engine::assets::TensorStorageType storage_type,
     engine::core::AttentionPreference attention_preference,
     Bf16ActivationMode bf16_activations,
-    BreezePerfOptions perf)
+    BreezePerfOptions perf,
+    std::optional<int64_t> gpu_layers)
     : impl_(std::make_unique<Impl>(
           std::move(assets),
           execution,
@@ -2034,7 +2095,8 @@ BreezeGeneratorRuntime::BreezeGeneratorRuntime(
           storage_type,
           attention_preference,
           bf16_activations,
-          perf)) {}
+          perf,
+          gpu_layers)) {}
 
 BreezeGeneratorRuntime::~BreezeGeneratorRuntime() = default;
 

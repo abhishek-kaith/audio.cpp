@@ -315,8 +315,86 @@ int main(int argc, char ** argv) {
                 }
             }
         }
+        {
+            // Layer 0 in its own host buffer marked as weights, as a model loads
+            // its CPU layers; on a device backend it then runs on the CPU.
+            auto * host_context = ggml_init({256 * 1024, nullptr, true});
+            if (!host_context) { throw std::runtime_error("host weight context allocation failed"); }
+            ContextGuard host_context_guard{host_context};
+            engine::core::ExecutionContext host_execution(engine::core::BackendConfig{});
+            std::vector<std::pair<engine::core::TensorValue, engine::core::TensorValue>> host_copies;
+            auto split_weights = weights;
+            auto & host_layer = split_weights.stack.layers[0];
+            for (auto * value : {&*host_layer.input_norm.weight, &*host_layer.post_norm.weight,
+                                 &*host_layer.q_norm.weight, &*host_layer.k_norm.weight,
+                                 &host_layer.self_attention.q_weight, &host_layer.self_attention.k_weight,
+                                 &host_layer.self_attention.v_weight, &host_layer.self_attention.out_weight,
+                                 &host_layer.mlp.gate_proj.weight, &host_layer.mlp.up_proj.weight,
+                                 &host_layer.mlp.down_proj.weight}) {
+                auto copy = *value;
+                copy.tensor = ggml_dup_tensor(host_context, value->tensor);
+                host_copies.emplace_back(*value, copy);
+                *value = copy;
+            }
+            auto * host_buffer = ggml_backend_alloc_ctx_tensors(host_context, host_execution.backend());
+            if (!host_buffer) { throw std::runtime_error("host weight buffer allocation failed"); }
+            BufferGuard host_buffer_guard{host_buffer};
+            ggml_backend_buffer_set_usage(host_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            for (const auto & [source, copy] : host_copies) {
+                std::vector<unsigned char> bytes(ggml_nbytes(source.tensor));
+                ggml_backend_tensor_get(source.tensor, bytes.data(), 0, bytes.size());
+                ggml_backend_tensor_set(copy.tensor, bytes.data(), 0, bytes.size());
+            }
+            auto split_config = config;
+            split_config.host_backend = host_execution.backend();
+            split_config.host_layers = 1;
+            engine::modules::CausalDecoderRuntime split(execution, split_config, split_weights);
+            engine::modules::CausalDecoderRuntime split_lanes(execution, split_config, split_weights);
+            for (const int steps : {11, 5, 41}) {
+                const auto embeddings = pattern(steps * 64, .3f);
+                const auto expected = reference.prefill_embeddings(embeddings, steps);
+                close(split.prefill_embeddings(embeddings, steps).logits, expected.logits);
+                close(split.prefill_embeddings_into_decode_cache(embeddings, steps, 64).logits, expected.logits);
+                reference.start_decode_embeddings(expected.state, 64);
+                for (int step = 0; step < 4; ++step) {
+                    const auto next = pattern(64, .1f * (step + 1));
+                    close(split.decode_embedding(next).logits, reference.decode_embedding(next).logits);
+                }
+                split.release_prefill_graph();
+            }
+            {
+                const auto embeddings = pattern(28 * 64, .3f);
+                auto expected = reference.prefill_embeddings(embeddings, 28);
+                close(split.prefill_embeddings_into_cache(embeddings, 28, 32, 8).logits, expected.logits);
+                reference.start_decode_tokens(expected.state, 32);
+                for (int token = 0; token < 3; ++token) {
+                    close(split.decode_token(token + 7).logits, reference.decode_token(token + 7).logits);
+                }
+            }
+            for (const auto & [steps_a, steps_b] : std::array<std::array<int, 2>, 2>{{{11, 5}, {3, 17}}}) {
+                const auto prompt_a = pattern(steps_a * 64, .3f);
+                const auto prompt_b = pattern(steps_b * 64, -.25f);
+                const auto expected = lanes.prefill_embeddings_into_batched_decode_cache({prompt_a, prompt_b}, 32);
+                const auto actual = split_lanes.prefill_embeddings_into_batched_decode_cache({prompt_a, prompt_b}, 32);
+                close(actual[0].logits, expected[0].logits);
+                close(actual[1].logits, expected[1].logits);
+                for (int step = 0; step < 4; ++step) {
+                    const auto next = pattern(64, .1f * (step + 1));
+                    auto paired = next;
+                    paired.insert(paired.end(), next.begin(), next.end());
+                    close(split_lanes.decode_embeddings_batched(paired, 2).logits,
+                          lanes.decode_embeddings_batched(paired, 2).logits);
+                }
+            }
+            bool rejected = false;
+            auto bounded_config = split_config;
+            bounded_config.batched_attention_alignment = 8;
+            try { engine::modules::CausalDecoderRuntime bounded(execution, bounded_config, split_weights); }
+            catch (const std::runtime_error &) { rejected = true; }
+            if (!rejected) { throw std::runtime_error("host layers accepted bounded batched attention"); }
+        }
         std::cout << "PASS chunk boundaries, repeated prefill, kept prefix, decode, reset, capacity, reference parity, "
-                     "batched embedding and token lanes\n";
+                     "batched embedding and token lanes, host layers\n";
         engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(started));
         return 0;
     } catch (const std::exception & error) {
