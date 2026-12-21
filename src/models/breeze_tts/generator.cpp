@@ -2,6 +2,7 @@
 
 #include "engine/framework/core/backend.h"
 #include "engine/framework/core/backend_weight_store.h"
+#include "engine/framework/core/split_graph.h"
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/modules/linear_module.h"
 #include "engine/framework/modules/structural_modules.h"
@@ -453,14 +454,6 @@ struct BreezeWeights {
     core::TensorValue depth_heads;
 };
 
-// Pinned memory when the device offers it: the CPU reads it at the same speed,
-// and prefill copies host-layer weights to the device faster from it.
-ggml_backend_buffer_type_t host_weight_buffer_type(ggml_backend_t device_backend, ggml_backend_t host_backend) {
-    ggml_backend_dev_t device = ggml_backend_get_device(device_backend);
-    ggml_backend_buffer_type_t pinned = device != nullptr ? ggml_backend_dev_host_buffer_type(device) : nullptr;
-    return pinned != nullptr ? pinned : ggml_backend_get_default_buffer_type(host_backend);
-}
-
 // The first layers go to the CPU: the step's input embedding comes from the
 // host and everything after the backbone runs on the device, so the hidden
 // state crosses over once per step.
@@ -475,6 +468,24 @@ int64_t backbone_host_layers(
         return 0;
     }
     return config.layers - *gpu_layers;
+}
+
+bool text_on_host(const core::ExecutionContext & execution, const BreezePlacement & placement) {
+    return !core::is_host_backend(execution.backend()) &&
+           placement.text_on_host.value_or(placement.gpu_layers.has_value());
+}
+
+// The CPU backend that runs whatever the placement keeps in host memory.
+std::unique_ptr<core::ExecutionContext> host_execution_for(
+    const BreezeTTSConfig & config,
+    const core::ExecutionContext & execution,
+    const BreezePlacement & placement) {
+    if (backbone_host_layers(config, execution, placement.gpu_layers) == 0 && !text_on_host(execution, placement)) {
+        return nullptr;
+    }
+    core::BackendConfig host;
+    host.threads = execution.config().threads;
+    return std::make_unique<core::ExecutionContext>(host);
 }
 
 std::shared_ptr<const BreezeWeights> load_weights(
@@ -498,7 +509,7 @@ std::shared_ptr<const BreezeWeights> load_weights(
             execution.backend_type(),
             "breeze_tts.generator.host_weights",
             weight_context_bytes,
-            host_weight_buffer_type(execution.backend(), backbone_runtime_config.host_backend));
+            core::host_weight_buffer_type(execution.backend(), backbone_runtime_config.host_backend));
     }
     const auto & source = *assets.weights;
     const auto & config = assets.config;
@@ -1219,11 +1230,13 @@ struct BreezeGeneratorRuntime::Impl {
         core::AttentionPreference attention_preference = core::AttentionPreference::Auto,
         Bf16ActivationMode bf16_activations = Bf16ActivationMode::Auto,
         BreezePerfOptions perf = {},
-        std::optional<int64_t> gpu_layers = std::nullopt)
+        BreezePlacement placement = {})
         : assets(std::move(assets)),
           execution(execution),
+          host_execution(this->assets ? host_execution_for(this->assets->config, execution, placement) : nullptr),
           tokenizer(this->assets),
-          text_encoder(this->assets, execution, graph_arena_bytes, weight_context_bytes, storage_type),
+          text_encoder(this->assets, execution, graph_arena_bytes, weight_context_bytes, storage_type,
+              text_on_host(execution, placement) ? host_execution->backend() : nullptr),
           sampling_policy(sampling::resolve_torch_cuda_sampling_policy(
               execution.backend_type(),
               execution.config().device,
@@ -1251,15 +1264,13 @@ struct BreezeGeneratorRuntime::Impl {
         depth_runtime_config = depth_config(
             config, execution.backend_type(), graph_arena_bytes, allow_depth_flash, bf16_reference,
             perf_backend && perf.skip_cache_round);
-        const int64_t host_layers = backbone_host_layers(config, execution, gpu_layers);
+        const int64_t host_layers = backbone_host_layers(config, execution, placement.gpu_layers);
         if (host_layers > 0) {
-            core::BackendConfig host_config;
-            host_config.threads = execution.config().threads;
-            host_execution = std::make_unique<core::ExecutionContext>(host_config);
             backbone_runtime_config.host_backend = host_execution->backend();
             backbone_runtime_config.host_layers = host_layers;
         }
         engine::debug::trace_log_scalar("breeze_tts.backbone.host_layers", host_layers);
+        engine::debug::trace_log_scalar("breeze_tts.text_on_host", text_on_host(execution, placement));
         weights = load_weights(*this->assets, execution, weight_context_bytes, storage_type, backbone_runtime_config);
         backbone_cond = std::make_unique<modules::CausalDecoderRuntime>(execution, backbone_runtime_config, weights->backbone);
         backbone_uncond = std::make_unique<modules::CausalDecoderRuntime>(execution, backbone_runtime_config, weights->backbone);
@@ -2046,14 +2057,14 @@ struct BreezeGeneratorRuntime::Impl {
 
     std::shared_ptr<const BreezeTTSAssets> assets;
     core::ExecutionContext & execution;
+    // Runs what the placement keeps in host memory; declared before the
+    // weights and runtimes that use its backend so it outlives them.
+    std::unique_ptr<core::ExecutionContext> host_execution;
     BreezeTextTokenizer tokenizer;
     BreezeT5Gemma2TextEncoderRuntime text_encoder;
     sampling::TorchCudaSamplingPolicy sampling_policy;
     modules::CausalDecoderRuntimeConfig backbone_runtime_config;
     modules::CausalDecoderRuntimeConfig depth_runtime_config;
-    // Runs the backbone's host layers; declared before the weights and
-    // runtimes that use its backend so it outlives them.
-    std::unique_ptr<core::ExecutionContext> host_execution;
     std::shared_ptr<const BreezeWeights> weights;
     std::unique_ptr<modules::CausalDecoderRuntime> backbone_cond;
     std::unique_ptr<modules::CausalDecoderRuntime> backbone_uncond;
@@ -2086,7 +2097,7 @@ BreezeGeneratorRuntime::BreezeGeneratorRuntime(
     engine::core::AttentionPreference attention_preference,
     Bf16ActivationMode bf16_activations,
     BreezePerfOptions perf,
-    std::optional<int64_t> gpu_layers)
+    BreezePlacement placement)
     : impl_(std::make_unique<Impl>(
           std::move(assets),
           execution,
@@ -2096,7 +2107,7 @@ BreezeGeneratorRuntime::BreezeGeneratorRuntime(
           attention_preference,
           bf16_activations,
           perf,
-          gpu_layers)) {}
+          placement)) {}
 
 BreezeGeneratorRuntime::~BreezeGeneratorRuntime() = default;
 

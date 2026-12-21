@@ -107,6 +107,7 @@ audiocpp_cli \
 | `breeze_tts.round_bf16_fusion` | `true`, `false` | `false` | On CUDA, fold the bf16 activation rounding into the RMS-norm, add and SwiGLU kernels that produce it. Output is bit-identical; it only saves kernel launches. Other models are unaffected. |
 | `breeze_tts.batched_cfg` | `true`, `false` | `false` | Decode both CFG backbone branches as one batch-2 step on CUDA. |
 | `breeze_tts.gpu_layers` | integer >= 0 | all layers | Backbone layers kept on the GPU; see [GPU and CPU layers](#gpu-and-cpu-layers). |
+| `breeze_tts.text_on_host` | `true`, `false` | `true` with `gpu_layers`, else `false` | Text encoder and its embedding table in RAM; see [GPU and CPU layers](#gpu-and-cpu-layers). |
 
 For long-form generation without reference audio, the first text chunk's generated
 audio codes and text serve as a fixed voice reference for subsequent chunks. This
@@ -195,20 +196,27 @@ To use the per-codebook depth and host KV-transfer paths, disable the three defa
 `breeze_tts.gpu_layers=N` keeps the last `N` of the backbone's layers on the GPU.
 The layers before them keep their weights (in pinned host memory when the GPU
 offers it) and their KV cache in RAM and run on the CPU, through a
-`ggml_backend_sched` that copies the hidden state across once per step. The
-text encoder, depth decoder, LM head and codec stay on the GPU. Each layer moved
-saves its weights (about 51 MiB at Q8_0) and its KV cache (4 KiB per cached
-step for each CFG branch).
+`ggml_backend_sched` that copies the hidden state across once per step. Each
+layer moved saves its weights (about 51 MiB at Q8_0) and its KV cache (4 KiB per
+cached step for each CFG branch).
+
+Setting `gpu_layers` also keeps the text encoder in RAM (`text_on_host`, which
+can be given on its own or turned off): its embedding table (576 MiB, looked up
+on the CPU) and its layers (707 MiB, pinned). It runs once per line; on CUDA,
+prompts of 32 or more tokens run its matmuls on the GPU with the weights copied
+over, shorter ones on the CPU. The depth decoder, LM head and codec stay on the
+GPU. On a small GPU, give `gpu_layers` alone, as high as still fits.
 
 Decode speed then depends on RAM bandwidth and `--threads`; `batched_cfg` helps,
 since both branches read the CPU layers' weights once. On CUDA, a prompt
 prefill of 32 or more tokens copies each CPU layer's weights to the GPU for its
-matmuls, so prefill stays fast but briefly needs room for the largest weight. CPU attention
-accumulates in F16 and the CPU matmuls quantize activations differently from
-CUDA, so output is close to, not identical with, the all-GPU path.
+matmuls, so prefill stays fast but briefly needs room for the largest weight.
+CPU attention accumulates in F16 and the CPU matmuls quantize activations
+differently from CUDA, so output is close to, not identical with, the all-GPU
+path.
 
 ```text
---session-option breeze_tts.gpu_layers=14
+--session-option breeze_tts.gpu_layers=20
 ```
 
 ## Metal and the reference bf16 path

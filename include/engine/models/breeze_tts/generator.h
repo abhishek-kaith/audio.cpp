@@ -54,9 +54,17 @@ struct BreezePerfOptions {
     bool batched_cfg = false;
 };
 
-// gpu_layers keeps that many backbone layers on the execution device; the
-// layers before them keep their weights and K/V cache in host memory and run on
-// the CPU. Unset (or at least the layer count) keeps every layer on the device.
+// Where the model's parts go on a GPU too small for all of it. Both unset keep
+// everything on the device; on the CPU backend both are ignored.
+struct BreezePlacement {
+    // Backbone layers kept on the device; the layers before them keep their
+    // weights and K/V cache in host memory and run on the CPU.
+    std::optional<int64_t> gpu_layers;
+    // The text encoder and its embedding table in host memory; unset follows
+    // whether gpu_layers is set.
+    std::optional<bool> text_on_host;
+};
+
 class BreezeGeneratorRuntime {
 public:
     BreezeGeneratorRuntime(
@@ -68,7 +76,7 @@ public:
         engine::core::AttentionPreference attention_preference = engine::core::AttentionPreference::Auto,
         Bf16ActivationMode bf16_activations = Bf16ActivationMode::Auto,
         BreezePerfOptions perf = {},
-        std::optional<int64_t> gpu_layers = std::nullopt);
+        BreezePlacement placement = {});
     ~BreezeGeneratorRuntime();
 
     engine::runtime::AudioBuffer generate(

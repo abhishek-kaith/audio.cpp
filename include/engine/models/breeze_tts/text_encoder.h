@@ -15,6 +15,10 @@ struct BreezeProjectedText {
     std::vector<float> values;
 };
 
+// With a host_backend (a CPU backend), the weights stay in host memory: the
+// embedding rows are looked up on the CPU and, for prompts of the device's
+// offload batch size or more, the layers' matmuls run on the device with their
+// weights copied over; shorter prompts run on the CPU.
 class BreezeT5Gemma2TextEncoderRuntime {
 public:
     BreezeT5Gemma2TextEncoderRuntime(
@@ -22,7 +26,8 @@ public:
         engine::core::ExecutionContext & execution,
         size_t graph_arena_bytes,
         size_t weight_context_bytes,
-        engine::assets::TensorStorageType storage_type);
+        engine::assets::TensorStorageType storage_type,
+        ggml_backend_t host_backend = nullptr);
     ~BreezeT5Gemma2TextEncoderRuntime();
 
     BreezeProjectedText encode(const std::vector<int32_t> & input_ids);

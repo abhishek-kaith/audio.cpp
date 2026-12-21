@@ -561,6 +561,7 @@ add_library(engine_core OBJECT
     src/framework/core/deferred_tensor_writer.cpp
     src/framework/core/graph_workspace.cpp
     src/framework/core/prepared_graph.cpp
+    src/framework/core/split_graph.cpp
     src/framework/core/execution_context.cpp
     src/framework/moe_engine/moe_engine.cpp
     src/framework/moe_engine/moe_prepared_graph.cpp

@@ -254,9 +254,15 @@
       {
         "name": "gpu_layers",
         "type": "int",
-        "description": "Backbone layers kept on the GPU. The first (layers - gpu_layers) backbone layers keep their weights and KV cache in host memory and run on the CPU, so the model fits in less VRAM at the cost of decode speed. Unset, or at least the layer count, keeps every layer on the GPU. Ignored on the CPU backend.",
+        "description": "Backbone layers kept on the GPU. The first (layers - gpu_layers) backbone layers keep their weights and KV cache in host memory and run on the CPU, so the model fits in less VRAM at the cost of decode speed. Unset, or at least the layer count, keeps every layer on the GPU. Setting it also turns text_on_host on unless that is given. Ignored on the CPU backend.",
         "required": false,
         "min": 0
+      },
+      {
+        "name": "text_on_host",
+        "type": "bool",
+        "description": "Keep the text encoder and its embedding table in host memory. Rows are looked up on the CPU; prompts of 32 or more tokens run the encoder's matmuls on the GPU with the weights copied over per line, shorter ones run on the CPU. Defaults to on when gpu_layers is set, off otherwise. Ignored on the CPU backend.",
+        "required": false
       }
     ],
     "load": []
