@@ -316,8 +316,9 @@ int main(int argc, char ** argv) {
             }
         }
         {
-            // Layer 0 in its own host buffer marked as weights, as a model loads
-            // its CPU layers; on a device backend it then runs on the CPU.
+            // Layer 0 and the token embedding in their own host buffer marked as
+            // weights, as a model loads its CPU layers; on a device backend they
+            // then run on the CPU (row lookups always, matmuls below 32 rows).
             auto * host_context = ggml_init({256 * 1024, nullptr, true});
             if (!host_context) { throw std::runtime_error("host weight context allocation failed"); }
             ContextGuard host_context_guard{host_context};
@@ -325,7 +326,8 @@ int main(int argc, char ** argv) {
             std::vector<std::pair<engine::core::TensorValue, engine::core::TensorValue>> host_copies;
             auto split_weights = weights;
             auto & host_layer = split_weights.stack.layers[0];
-            for (auto * value : {&*host_layer.input_norm.weight, &*host_layer.post_norm.weight,
+            for (auto * value : {&split_weights.token_embedding,
+                                 &*host_layer.input_norm.weight, &*host_layer.post_norm.weight,
                                  &*host_layer.q_norm.weight, &*host_layer.k_norm.weight,
                                  &host_layer.self_attention.q_weight, &host_layer.self_attention.k_weight,
                                  &host_layer.self_attention.v_weight, &host_layer.self_attention.out_weight,

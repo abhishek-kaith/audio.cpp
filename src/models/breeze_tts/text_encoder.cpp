@@ -2,6 +2,7 @@
 
 #include "engine/framework/core/backend.h"
 #include "engine/framework/core/backend_weight_store.h"
+#include "engine/framework/core/split_graph.h"
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/modules/linear_module.h"
 #include "engine/framework/modules/primitive_modules.h"
@@ -84,6 +85,9 @@ modules::T5GemmaEncoderLayerWeights load_text_layer(
 }
 
 struct BreezeT5Gemma2TextWeights {
+    // Only the embedding table, and only with weights in host memory: the CPU
+    // looks rows up, so it stays out of pinned memory.
+    std::shared_ptr<core::BackendWeightStore> embedding_store;
     std::shared_ptr<core::BackendWeightStore> store;
     modules::T5GemmaEncoderWeights encoder;
     modules::LinearWeights projector;
@@ -93,16 +97,32 @@ std::shared_ptr<const BreezeT5Gemma2TextWeights> load_text_weights(
     const BreezeTTSAssets & assets,
     core::ExecutionContext & execution,
     size_t weight_context_bytes,
-    assets::TensorStorageType storage_type) {
+    assets::TensorStorageType storage_type,
+    ggml_backend_t host_backend) {
     auto out = std::make_shared<BreezeT5Gemma2TextWeights>();
-    out->store = std::make_shared<core::BackendWeightStore>(
-        execution.backend(),
-        execution.backend_type(),
-        "breeze_tts.text_encoder.weights",
-        weight_context_bytes);
+    // The device's backend type keeps the stored weight types the same either way.
+    if (host_backend != nullptr) {
+        out->embedding_store = std::make_shared<core::BackendWeightStore>(
+            host_backend,
+            execution.backend_type(),
+            "breeze_tts.text_encoder.embedding",
+            weight_context_bytes);
+        out->store = std::make_shared<core::BackendWeightStore>(
+            host_backend,
+            execution.backend_type(),
+            "breeze_tts.text_encoder.weights",
+            weight_context_bytes,
+            core::host_weight_buffer_type(execution.backend(), host_backend));
+    } else {
+        out->store = std::make_shared<core::BackendWeightStore>(
+            execution.backend(),
+            execution.backend_type(),
+            "breeze_tts.text_encoder.weights",
+            weight_context_bytes);
+    }
     const auto & source = *assets.weights;
     const auto & config = assets.config;
-    out->encoder.embed_tokens = out->store->load_tensor(
+    out->encoder.embed_tokens = (out->embedding_store ? out->embedding_store : out->store)->load_tensor(
         source,
         "text_encoder.embed_tokens.weight",
         storage_type,
@@ -121,6 +141,9 @@ std::shared_ptr<const BreezeT5Gemma2TextWeights> load_text_weights(
         config.text_hidden_size,
         false);
     out->store->upload();
+    if (out->embedding_store) {
+        out->embedding_store->upload();
+    }
     return out;
 }
 
@@ -134,6 +157,7 @@ struct BreezeT5Gemma2TextEncoderRuntime::Impl {
     struct Graph {
         Graph(
             core::ExecutionContext & execution,
+            ggml_backend_t host_backend,
             size_t graph_arena_bytes,
             const BreezeTTSConfig & config,
             std::shared_ptr<const BreezeT5Gemma2TextWeights> weights,
@@ -170,12 +194,17 @@ struct BreezeT5Gemma2TextEncoderRuntime::Impl {
             ggml_set_output(output);
             graph = ggml_new_graph_custom(ctx.get(), 65536, false);
             ggml_build_forward_expand(graph, output);
-            if (core::is_host_backend(execution.backend())) {
-                params_buffer = ggml_backend_alloc_ctx_tensors(ctx.get(), execution.backend());
-            }
-            galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(execution.backend()));
-            if (galloc == nullptr || !ggml_gallocr_reserve(galloc, graph) || !ggml_gallocr_alloc_graph(galloc, graph)) {
-                throw std::runtime_error("failed to allocate BreezeTTS text encoder graph");
+            if (host_backend != nullptr) {
+                split = std::make_unique<core::SplitGraph>("breeze_tts.text_encoder", execution.backend(),
+                    host_backend, execution.config().threads, ctx.get(), graph, std::vector<const ggml_tensor *>{}, true);
+            } else {
+                if (core::is_host_backend(execution.backend())) {
+                    params_buffer = ggml_backend_alloc_ctx_tensors(ctx.get(), execution.backend());
+                }
+                galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(execution.backend()));
+                if (galloc == nullptr || !ggml_gallocr_reserve(galloc, graph) || !ggml_gallocr_alloc_graph(galloc, graph)) {
+                    throw std::runtime_error("failed to allocate BreezeTTS text encoder graph");
+                }
             }
         }
 
@@ -202,7 +231,10 @@ struct BreezeT5Gemma2TextEncoderRuntime::Impl {
             core::write_tensor_i32(positions_value, pos);
             core::write_tensor_f32(attention_value, mask);
             core::set_backend_threads(execution.backend(), execution.config().threads);
-            if (core::compute_backend_graph(execution.backend(), graph, nullptr, "breeze_tts.text_encoder") != GGML_STATUS_SUCCESS) {
+            const ggml_status status = split
+                ? split->compute(graph)
+                : core::compute_backend_graph(execution.backend(), graph, nullptr, "breeze_tts.text_encoder");
+            if (status != GGML_STATUS_SUCCESS) {
                 throw std::runtime_error("BreezeTTS text encoder graph compute failed");
             }
             return {tokens, core::read_tensor_f32(output)};
@@ -223,6 +255,7 @@ struct BreezeT5Gemma2TextEncoderRuntime::Impl {
         ggml_cgraph * graph = nullptr;
         ggml_gallocr_t galloc = nullptr;
         ggml_backend_buffer_t params_buffer = nullptr;
+        std::unique_ptr<core::SplitGraph> split;
     };
 
     Impl(
@@ -230,11 +263,13 @@ struct BreezeT5Gemma2TextEncoderRuntime::Impl {
         core::ExecutionContext & execution,
         size_t graph_arena_bytes,
         size_t weight_context_bytes,
-        assets::TensorStorageType storage_type)
+        assets::TensorStorageType storage_type,
+        ggml_backend_t host_backend)
         : assets(std::move(assets)),
           execution(execution),
+          host_backend(host_backend),
           graph_arena_bytes(graph_arena_bytes),
-          weights(load_text_weights(*this->assets, execution, weight_context_bytes, storage_type)) {}
+          weights(load_text_weights(*this->assets, execution, weight_context_bytes, storage_type, host_backend)) {}
 
     BreezeProjectedText encode(const std::vector<int32_t> & input_ids) {
         const auto start = Clock::now();
@@ -243,7 +278,7 @@ struct BreezeT5Gemma2TextEncoderRuntime::Impl {
             throw std::runtime_error("BreezeTTS text encoder requires non-empty input");
         }
         if (graph == nullptr || graph->tokens != tokens) {
-            graph = std::make_unique<Graph>(execution, graph_arena_bytes, assets->config, weights, tokens);
+            graph = std::make_unique<Graph>(execution, host_backend, graph_arena_bytes, assets->config, weights, tokens);
         }
         auto out = graph->run(input_ids);
         engine::debug::timing_log_scalar("breeze_tts.text_encoder.total_ms", engine::debug::elapsed_ms(start));
@@ -256,6 +291,7 @@ struct BreezeT5Gemma2TextEncoderRuntime::Impl {
 
     std::shared_ptr<const BreezeTTSAssets> assets;
     core::ExecutionContext & execution;
+    ggml_backend_t host_backend = nullptr;
     size_t graph_arena_bytes = 0;
     std::shared_ptr<const BreezeT5Gemma2TextWeights> weights;
     std::unique_ptr<Graph> graph;
@@ -266,8 +302,10 @@ BreezeT5Gemma2TextEncoderRuntime::BreezeT5Gemma2TextEncoderRuntime(
     engine::core::ExecutionContext & execution,
     size_t graph_arena_bytes,
     size_t weight_context_bytes,
-    engine::assets::TensorStorageType storage_type)
-    : impl_(std::make_unique<Impl>(std::move(assets), execution, graph_arena_bytes, weight_context_bytes, storage_type)) {}
+    engine::assets::TensorStorageType storage_type,
+    ggml_backend_t host_backend)
+    : impl_(std::make_unique<Impl>(
+          std::move(assets), execution, graph_arena_bytes, weight_context_bytes, storage_type, host_backend)) {}
 
 BreezeT5Gemma2TextEncoderRuntime::~BreezeT5Gemma2TextEncoderRuntime() = default;
 

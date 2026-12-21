@@ -13,7 +13,6 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -134,7 +133,7 @@ void validate_session_options(
                              "breeze_tts.perf_mode", "breeze_tts.fused_depth",
                              "breeze_tts.direct_prefill", "breeze_tts.skip_cache_round",
                              "breeze_tts.round_bf16_fusion", "breeze_tts.batched_cfg",
-                             "breeze_tts.gpu_layers"}) {
+                             "breeze_tts.gpu_layers", "breeze_tts.text_on_host"}) {
         if (contract.session_option_keys.find(key) == contract.session_option_keys.end()) {
             validation_options.options.erase(key);
         }
@@ -180,12 +179,16 @@ bool round_bf16_fusion_from_options(const runtime::SessionOptions & options) {
     return enabled;
 }
 
-std::optional<int64_t> gpu_layers_from_options(const runtime::SessionOptions & options) {
-    const auto layers = runtime::parse_i64_option(options.options, {"breeze_tts.gpu_layers"});
-    if (layers.has_value() && *layers < 0) {
+BreezePlacement placement_from_options(const runtime::SessionOptions & options) {
+    BreezePlacement placement;
+    placement.gpu_layers = runtime::parse_i64_option(options.options, {"breeze_tts.gpu_layers"});
+    if (placement.gpu_layers.has_value() && *placement.gpu_layers < 0) {
         throw std::runtime_error("breeze_tts.gpu_layers must be non-negative");
     }
-    return layers;
+    if (const auto value = runtime::find_option(options.options, {"breeze_tts.text_on_host"})) {
+        placement.text_on_host = runtime::parse_bool_option(*value, "breeze_tts.text_on_host");
+    }
+    return placement;
 }
 
 uint64_t fnv1a_mix(uint64_t hash, const void * data, size_t size) {
@@ -267,7 +270,7 @@ BreezeTTSSession::BreezeTTSSession(
         attention_preference,
         bf16_activations,
         perf,
-        gpu_layers_from_options(options));
+        placement_from_options(options));
 }
 
 BreezeTTSSession::~BreezeTTSSession() = default;

@@ -2,12 +2,12 @@
 
 #include "engine/framework/core/backend.h"
 #include "engine/framework/core/module.h"
+#include "engine/framework/core/split_graph.h"
 #include "engine/framework/debug/profiler.h"
 #include "engine/framework/debug/trace.h"
 #include "engine/framework/modules/lookup_modules.h"
 #include "engine/framework/modules/primitive_modules.h"
 
-#include <ggml-alloc.h>
 #include <ggml-backend.h>
 #include <ggml.h>
 
@@ -17,7 +17,6 @@
 #include <memory>
 #include <stdexcept>
 #include <type_traits>
-#include <unordered_set>
 #include <utility>
 
 namespace engine::modules {
@@ -72,119 +71,6 @@ void validate_runtime_config(const CausalDecoderRuntimeConfig & config) {
         }
     }
 }
-
-struct SchedulerDeleter {
-    void operator()(ggml_backend_sched_t sched) const noexcept {
-        ggml_backend_sched_free(sched);
-    }
-};
-
-struct BufferDeleter {
-    void operator()(ggml_backend_buffer_t buffer) const noexcept {
-        ggml_backend_buffer_free(buffer);
-    }
-};
-
-using BufferPtr = std::unique_ptr<ggml_backend_buffer, BufferDeleter>;
-
-BufferPtr allocate_fixed_tensors(ggml_backend_buffer_type_t type, const std::vector<ggml_tensor *> & tensors) {
-    if (tensors.empty()) {
-        return nullptr;
-    }
-    const size_t alignment = ggml_backend_buft_get_alignment(type);
-    size_t bytes = alignment;
-    for (const ggml_tensor * tensor : tensors) {
-        bytes += GGML_PAD(ggml_backend_buft_get_alloc_size(type, tensor), alignment);
-    }
-    BufferPtr buffer(ggml_backend_buft_alloc_buffer(type, bytes));
-    if (buffer == nullptr) {
-        throw std::runtime_error("failed to allocate CausalDecoderRuntime fixed tensors");
-    }
-    ggml_tallocr allocator = ggml_tallocr_new(buffer.get());
-    for (ggml_tensor * tensor : tensors) {
-        if (ggml_tallocr_alloc(&allocator, tensor) != GGML_STATUS_SUCCESS) {
-            throw std::runtime_error("failed to place a CausalDecoderRuntime fixed tensor");
-        }
-    }
-    return buffer;
-}
-
-// Room for every tensor the graph touches; ggml sizes several of the
-// scheduler's arrays from this, so the 65536-node graph capacity would cost
-// gigabytes of address space per scheduler.
-size_t scheduler_graph_size(ggml_cgraph * graph) {
-    std::unordered_set<const ggml_tensor *> tensors;
-    const auto insert = [&tensors](const ggml_tensor * tensor) {
-        if (tensor != nullptr) {
-            tensors.insert(tensor);
-            if (tensor->view_src != nullptr) {
-                tensors.insert(tensor->view_src);
-            }
-        }
-    };
-    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
-        const ggml_tensor * node = ggml_graph_node(graph, i);
-        insert(node);
-        for (const ggml_tensor * source : node->src) {
-            insert(source);
-        }
-    }
-    return std::max<size_t>(GGML_DEFAULT_GRAPH_SIZE, 2 * tensors.size());
-}
-
-// A graph whose host layers run on the CPU. The tensors the runtime writes or
-// reads between computes (inputs, outputs, K/V caches) get fixed storage: the
-// host layers' caches in host memory, the rest on the execution backend. The
-// scheduler allocates everything else once and runs each op where its weights
-// are. The graph is split exactly once: ggml rewrites node sources to its own
-// copies when it splits, so splitting it again would read freed copies.
-class SplitGraph {
-public:
-    SplitGraph(
-        const std::string & trace_name,
-        ggml_backend_t backend,
-        ggml_backend_t host_backend,
-        int threads,
-        ggml_context * context,
-        ggml_cgraph * graph,
-        const std::vector<const ggml_tensor *> & host_tensors,
-        bool offload_batches)
-        : host_backend_(host_backend), threads_(threads) {
-        std::vector<ggml_tensor *> fixed;
-        std::vector<ggml_tensor *> host_fixed;
-        for (ggml_tensor * tensor = ggml_get_first_tensor(context); tensor != nullptr;
-             tensor = ggml_get_next_tensor(context, tensor)) {
-            if (tensor->op != GGML_OP_NONE || tensor->view_src != nullptr || tensor->data != nullptr) {
-                continue;
-            }
-            const bool host = std::find(host_tensors.begin(), host_tensors.end(), tensor) != host_tensors.end();
-            (host ? host_fixed : fixed).push_back(tensor);
-        }
-        fixed_ = allocate_fixed_tensors(ggml_backend_get_default_buffer_type(backend), fixed);
-        host_fixed_ = allocate_fixed_tensors(ggml_backend_get_default_buffer_type(host_backend), host_fixed);
-        ggml_backend_t backends[] = {backend, host_backend};
-        // With offload_batches, ops of 32 or more rows on host weights run on
-        // the device, which copies those weights over first (prefill).
-        sched_.reset(ggml_backend_sched_new(backends, nullptr, 2, scheduler_graph_size(graph), false, offload_batches));
-        if (sched_ == nullptr || !ggml_backend_sched_alloc_graph(sched_.get(), graph)) {
-            throw std::runtime_error("failed to schedule a CausalDecoderRuntime graph across backends");
-        }
-        debug::trace_log_scalar(trace_name + ".host_layers.splits",
-            static_cast<int64_t>(ggml_backend_sched_get_n_splits(sched_.get())));
-    }
-
-    ggml_status compute(ggml_cgraph * graph) const {
-        core::set_backend_threads(host_backend_, threads_);
-        return ggml_backend_sched_graph_compute(sched_.get(), graph);
-    }
-
-private:
-    ggml_backend_t host_backend_ = nullptr;
-    int threads_ = 1;
-    BufferPtr fixed_;
-    BufferPtr host_fixed_;
-    std::unique_ptr<ggml_backend_sched, SchedulerDeleter> sched_;
-};
 
 core::TensorValue token_embedding_input(
     core::ModuleBuildContext & ctx,
@@ -658,12 +544,12 @@ public:
         return config_.host_layers > 0;
     }
 
-    std::unique_ptr<SplitGraph> make_split_graph(
+    std::unique_ptr<core::SplitGraph> make_split_graph(
         ggml_context * context,
         ggml_cgraph * graph,
         bool offload_batches,
         const std::vector<const ggml_tensor *> & host_tensors = {}) const {
-        return std::make_unique<SplitGraph>(
+        return std::make_unique<core::SplitGraph>(
             config_.trace_name, backend_, config_.host_backend, threads_, context, graph, host_tensors, offload_batches);
     }
 
@@ -677,7 +563,7 @@ public:
         return out;
     }
 
-    ggml_status compute_graph(ggml_cgraph * graph, const SplitGraph * split) const {
+    ggml_status compute_graph(ggml_cgraph * graph, const core::SplitGraph * split) const {
         if (split != nullptr) {
             return split->compute(graph);
         }
@@ -691,7 +577,7 @@ public:
         bool embedding_input;
         std::unique_ptr<ggml_context, GgmlContextDeleter> context;
         std::unique_ptr<ggml_gallocr, decltype(&ggml_gallocr_free)> allocator{nullptr, ggml_gallocr_free};
-        std::unique_ptr<SplitGraph> split;
+        std::unique_ptr<core::SplitGraph> split;
         ggml_cgraph * graph = nullptr;
         ggml_tensor * input = nullptr;
         ggml_tensor * positions = nullptr;
@@ -2436,7 +2322,7 @@ private:
     std::vector<ggml_tensor *> prefill_values_;
     ggml_cgraph * prefill_graph_ = nullptr;
     ggml_gallocr_t prefill_gallocr_ = nullptr;
-    std::unique_ptr<SplitGraph> prefill_split_;
+    std::unique_ptr<core::SplitGraph> prefill_split_;
     // Host-side copies of the persistent graph inputs. The gallocr may reuse
     // their memory after the last read within one compute, so they must be
     // re-uploaded before every recompute of a cached prefill graph.
@@ -2457,7 +2343,7 @@ private:
     std::vector<ggml_tensor *> batched_prefill_values_;
     ggml_cgraph * batched_prefill_graph_ = nullptr;
     ggml_gallocr_t batched_prefill_gallocr_ = nullptr;
-    std::unique_ptr<SplitGraph> batched_prefill_split_;
+    std::unique_ptr<core::SplitGraph> batched_prefill_split_;
     // Host-side copies, re-uploaded before every recompute (see prefill note).
     std::vector<int32_t> batched_prefill_positions_values_;
     std::vector<ggml_fp16_t> batched_prefill_attention_mask_values_;
@@ -2474,7 +2360,7 @@ private:
     ggml_tensor * block_hidden_ = nullptr;
     ggml_cgraph * block_graph_ = nullptr;
     ggml_gallocr_t block_allocator_ = nullptr;
-    std::unique_ptr<SplitGraph> block_split_;
+    std::unique_ptr<core::SplitGraph> block_split_;
     int64_t block_steps_ = 0;
     std::unique_ptr<ggml_context, GgmlContextDeleter> decode_ctx_;
     ggml_tensor * decode_input_ = nullptr;
@@ -2486,7 +2372,7 @@ private:
     ggml_tensor * decode_hidden_ = nullptr;
     ggml_cgraph * decode_graph_ = nullptr;
     ggml_backend_buffer_t decode_buffer_ = nullptr;
-    std::unique_ptr<SplitGraph> decode_split_;
+    std::unique_ptr<core::SplitGraph> decode_split_;
     std::vector<ggml_fp16_t> decode_attention_mask_values_;
     runtime::TransformerKVCache decode_cache_;
     int64_t decode_cache_steps_ = 0;
@@ -2503,7 +2389,7 @@ private:
     ggml_cgraph * batched_decode_graph_ = nullptr;
     ggml_backend_buffer_t batched_decode_buffer_ = nullptr;
     ggml_gallocr_t batched_decode_allocator_ = nullptr;
-    std::unique_ptr<SplitGraph> batched_decode_split_;
+    std::unique_ptr<core::SplitGraph> batched_decode_split_;
     std::vector<ggml_fp16_t> batched_decode_attention_mask_values_;
     std::vector<int32_t> batched_decode_cache_slots_;
     std::vector<int32_t> batched_decode_positions_values_;
