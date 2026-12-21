@@ -1055,16 +1055,18 @@ BreezeSpeechDecoderRuntime::BreezeSpeechDecoderRuntime(
     assets::TensorStorageType linear_weight_storage_type,
     assets::TensorStorageType conv_weight_storage_type,
     core::AttentionPreference attention_preference,
-    int64_t window_frames)
+    int64_t window_frames,
+    int64_t window_context_frames)
     : assets_(std::move(assets)),
       execution_context_(&execution_context),
       graph_arena_bytes_(graph_arena_bytes),
-      window_frames_(window_frames) {
+      window_frames_(window_frames),
+      window_context_frames_(window_context_frames) {
     if (assets_ == nullptr) {
         throw std::runtime_error("BreezeTTS speech decoder requires assets");
     }
-    if (window_frames_ < 0) {
-        throw std::runtime_error("BreezeTTS codec window must be non-negative");
+    if (window_frames_ < 0 || window_context_frames_ < 0) {
+        throw std::runtime_error("BreezeTTS codec window and its context must be non-negative");
     }
     weights_ = load_weights(
         *assets_,
@@ -1167,13 +1169,14 @@ runtime::AudioBuffer BreezeSpeechDecoderRuntime::decode(const BreezeSpeechCodes 
     return runtime::AudioBuffer{kSampleRate, 1, std::move(samples)};
 }
 
-// One graph of kLeftContextFrames + window_frames_ serves every window, the
-// first one included: causal attention and convolutions make its right padding
-// independent of the valid samples. Like the 300-frame chunks above, a window
-// sees only kLeftContextFrames of what came before it.
+// One graph of window_context_frames_ + window_frames_ serves every window,
+// the first one included: causal attention and convolutions make its right
+// padding independent of the valid samples. Like the 300-frame chunks above, a
+// window sees only window_context_frames_ of what came before it, where the
+// codec's 8 attention layers of 72 frames could reach much further.
 runtime::AudioBuffer BreezeSpeechDecoderRuntime::decode_windowed(const BreezeSpeechCodes & codec_codes) const {
     const auto total_start = Clock::now();
-    const int64_t capacity = kLeftContextFrames + window_frames_;
+    const int64_t capacity = window_context_frames_ + window_frames_;
     const int threads = std::max(1, execution_context_->config().threads);
     if (stream_graph_ == nullptr || !stream_graph_->matches(*weights_, capacity, execution_context_->backend(), threads)) {
         stream_graph_.reset();
@@ -1184,7 +1187,7 @@ runtime::AudioBuffer BreezeSpeechDecoderRuntime::decode_windowed(const BreezeSpe
     std::vector<float> samples;
     samples.reserve(static_cast<size_t>(codec_codes.frames * kDecodeSamplesPerCode));
     for (int64_t start = 0; start < codec_codes.frames; start += window_frames_) {
-        const int64_t context = std::min(kLeftContextFrames, start);
+        const int64_t context = std::min(window_context_frames_, start);
         const int64_t count = std::min(window_frames_, codec_codes.frames - start);
         const auto * window = codec_codes.codes.data() + (start - context) * groups;
         const auto decoded = stream_graph_->run(window, static_cast<size_t>((context + count) * groups));
