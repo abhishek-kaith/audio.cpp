@@ -250,6 +250,13 @@
         "description": "With guidance_scale != 1, decode the conditional and unconditional backbone branches as one batch-2 step. Batching changes matmul accumulation order, so output differs from the two-runtime path. CUDA only.",
         "required": false,
         "default": false
+      },
+      {
+        "name": "gpu_layers",
+        "type": "int",
+        "description": "Backbone layers kept on the GPU. The first (layers - gpu_layers) backbone layers keep their weights and KV cache in host memory and run on the CPU, so the model fits in less VRAM at the cost of decode speed. Unset, or at least the layer count, keeps every layer on the GPU. Ignored on the CPU backend.",
+        "required": false,
+        "min": 0
       }
     ],
     "load": []

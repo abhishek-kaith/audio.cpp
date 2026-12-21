@@ -32,6 +32,13 @@ struct CausalDecoderRuntimeConfig {
     // Zero keeps full-capacity attention; positive values cache bounded decode graphs.
     int64_t batched_attention_alignment = 0;
     bool reuse_batched_decode_scratch = false;
+    // The first host_layers layers have their weights in host memory and run on
+    // host_backend (a CPU backend); their K/V caches stay in host memory too. A
+    // ggml_backend_sched places each op where its weights are and copies the
+    // activations between the two backends. Zero runs every layer on the
+    // execution backend.
+    ggml_backend_t host_backend = nullptr;
+    int64_t host_layers = 0;
 };
 
 struct CausalDecoderRuntimeWeights {
