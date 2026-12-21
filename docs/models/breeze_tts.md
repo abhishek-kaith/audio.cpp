@@ -109,6 +109,7 @@ audiocpp_cli \
 | `breeze_tts.gpu_layers` | integer >= 0 | all layers | Backbone layers kept on the GPU; see [GPU and CPU layers](#gpu-and-cpu-layers). |
 | `breeze_tts.text_on_host` | `true`, `false` | `true` with `gpu_layers`, else `false` | Text encoder and its embedding table in RAM; see [GPU and CPU layers](#gpu-and-cpu-layers). |
 | `breeze_tts.codec_window_frames` | integer >= 0 | `64` with `gpu_layers`, else `0` | Offline codec decode in windows of this many frames; see [GPU and CPU layers](#gpu-and-cpu-layers). |
+| `breeze_tts.codec_window_context_frames` | integer >= 0 | `25` | Left context each codec window after the first decodes and drops; see [GPU and CPU layers](#gpu-and-cpu-layers). |
 
 For long-form generation without reference audio, the first text chunk's generated
 audio codes and text serve as a fixed voice reference for subsequent chunks. This
@@ -211,14 +212,21 @@ GPU. On a small GPU, give `gpu_layers` alone, as high as still fits.
 The offline codec decode needs GPU memory for the whole chunk it decodes, about
 7.7 MiB per frame (97 MiB per second of audio): 2.3 GiB for the reference's
 300-frame chunks. `codec_window_frames=N` decodes `N` frames at a time instead,
-each with the streaming path's 25 frames of left context, through one graph of
-`N + 25` frames that every window and take reuses: 64 frames (5.1 s) take about
-0.7 GiB, 32 frames about 0.45 GiB, at 25 / `N` more codec compute. Setting
-`gpu_layers` makes it 64 unless it is given; 0 keeps the 300-frame chunks. The
-codec's attention reaches 72 frames back in each of 8 layers, so a window that
-sees only 25 frames of what came before differs slightly from a longer chunk
-near its start, as the reference's own chunks do at every 300th frame; the
-first window matches exactly up to float rounding.
+each after the first with `codec_window_context_frames=C` frames of left context
+(25 unless given, as the reference's chunks have), through one graph of `N + C`
+frames that every window and take reuses: 64 frames (5.1 s) with 25 of context
+take about 0.7 GiB, 32 frames about 0.45 GiB, at `C / N` more codec compute. On
+an RTX 3050 with `gpu_layers=0`, a 28 s line peaked at 3.46 GB with 0 and 1.87 GB
+with 64. Setting `gpu_layers` makes it 64 unless it is given; 0 keeps the
+300-frame chunks.
+
+The codec's attention reaches 72 frames back in each of 8 layers, so a window
+that sees only `C` frames of what came before differs from a longer chunk near
+its start, as the reference's own chunks do at every 300th frame; the first
+window matches up to float rounding. With 64 and 25, the later windows' log-mel
+spectra stayed within about 1 dB of the 300-frame decode on average (3.7 dB in
+one window), with no clicks at the joins. `C=72` gives each window one full
+attention window of context for about 0.36 GiB more.
 
 Decode speed then depends on RAM bandwidth and `--threads`; `batched_cfg` helps,
 since both branches read the CPU layers' weights once. On CUDA, a prompt

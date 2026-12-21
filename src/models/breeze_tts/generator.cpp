@@ -490,6 +490,15 @@ int64_t codec_window_frames(const core::ExecutionContext & execution, const Bree
         ? kSmallGpuCodecWindowFrames : 0;
 }
 
+int64_t codec_window_context_frames(const BreezePlacement & placement) {
+    const int64_t frames = placement.codec_window_context_frames.value_or(
+        BreezeSpeechDecoderRuntime::kLeftContextFrames);
+    if (frames < 0) {
+        throw std::runtime_error("breeze_tts.codec_window_context_frames must be non-negative");
+    }
+    return frames;
+}
+
 // The CPU backend that runs whatever the placement keeps in host memory.
 std::unique_ptr<core::ExecutionContext> host_execution_for(
     const BreezeTTSConfig & config,
@@ -1322,7 +1331,9 @@ struct BreezeGeneratorRuntime::Impl {
             storage_type,
             attention_preference);
         const int64_t codec_window = codec_window_frames(execution, placement);
+        const int64_t codec_window_context = codec_window_context_frames(placement);
         engine::debug::trace_log_scalar("breeze_tts.codec_window_frames", codec_window);
+        engine::debug::trace_log_scalar("breeze_tts.codec_window_context_frames", codec_window_context);
         speech_decoder = std::make_unique<BreezeSpeechDecoderRuntime>(
             this->assets,
             execution,
@@ -1331,7 +1342,8 @@ struct BreezeGeneratorRuntime::Impl {
             storage_type,
             storage_type,
             attention_preference,
-            codec_window);
+            codec_window,
+            codec_window_context);
         depth_first_embed_staging_.assign(static_cast<size_t>(config.depth_hidden_size), 0.0F);
         depth_projected_pair_staging_.assign(static_cast<size_t>(2 * config.depth_hidden_size), 0.0F);
         depth_prefill_staging_.assign(static_cast<size_t>(4 * config.depth_hidden_size), 0.0F);

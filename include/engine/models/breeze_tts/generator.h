@@ -68,6 +68,9 @@ struct BreezePlacement {
     // when gpu_layers is set on a device, else zero; a value applies on every
     // backend.
     std::optional<int64_t> codec_window_frames;
+    // The frames before each window after the first that it decodes as context
+    // and drops; unset is the reference's 25.
+    std::optional<int64_t> codec_window_context_frames;
 };
 
 class BreezeGeneratorRuntime {

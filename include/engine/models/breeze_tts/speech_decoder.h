@@ -39,12 +39,13 @@ public:
         engine::assets::TensorStorageType linear_weight_storage_type,
         engine::assets::TensorStorageType conv_weight_storage_type,
         core::AttentionPreference attention_preference = core::AttentionPreference::Auto,
-        int64_t window_frames = 0);
+        int64_t window_frames = 0,
+        int64_t window_context_frames = kLeftContextFrames);
     ~BreezeSpeechDecoderRuntime();
 
     // Decodes up to 300 frames per graph, as the reference does. With
-    // window_frames, it decodes that many frames per graph instead, each with
-    // kLeftContextFrames of context, through one streaming graph.
+    // window_frames, it decodes that many frames per graph instead, each after
+    // the first with window_context_frames of context, through one graph.
     runtime::AudioBuffer decode(const BreezeSpeechCodes & codec_codes) const;
     static constexpr int64_t kLeftContextFrames = 25;
     runtime::AudioBuffer decode_stream_chunk(
@@ -69,6 +70,7 @@ private:
     std::shared_ptr<const BreezeSpeechDecoderWeights> weights_;
     size_t graph_arena_bytes_ = 0;
     int64_t window_frames_ = 0;
+    int64_t window_context_frames_ = kLeftContextFrames;
     bool allow_flash_attention_ = true;
     std::unique_ptr<core::ConstantTensorCache> constants_;
     mutable std::unique_ptr<BreezeSpeechDecoderGraph> graph_;
