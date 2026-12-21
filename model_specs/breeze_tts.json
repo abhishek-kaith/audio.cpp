@@ -263,6 +263,13 @@
         "type": "bool",
         "description": "Keep the text encoder and its embedding table in host memory. Rows are looked up on the CPU; prompts of 32 or more tokens run the encoder's matmuls on the GPU with the weights copied over per line, shorter ones run on the CPU. Defaults to on when gpu_layers is set, off otherwise. Ignored on the CPU backend.",
         "required": false
+      },
+      {
+        "name": "codec_window_frames",
+        "type": "int",
+        "description": "Offline codec decode in windows of this many frames (12.5 per second), each with 25 frames of left context, through one streaming graph, so its memory stays at about 7.7 MiB per frame of window plus context instead of growing with the take. 0 decodes up to 300 frames at once (the reference's chunking). Defaults to 64 when gpu_layers is set on a GPU, 0 otherwise. Window starts see only 25 frames of earlier context, as the reference's 300-frame chunks do, so output differs slightly from 0.",
+        "required": false,
+        "min": 0
       }
     ],
     "load": []

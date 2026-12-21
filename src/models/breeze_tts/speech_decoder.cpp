@@ -1054,12 +1054,17 @@ BreezeSpeechDecoderRuntime::BreezeSpeechDecoderRuntime(
     size_t constant_context_bytes,
     assets::TensorStorageType linear_weight_storage_type,
     assets::TensorStorageType conv_weight_storage_type,
-    core::AttentionPreference attention_preference)
+    core::AttentionPreference attention_preference,
+    int64_t window_frames)
     : assets_(std::move(assets)),
       execution_context_(&execution_context),
-      graph_arena_bytes_(graph_arena_bytes) {
+      graph_arena_bytes_(graph_arena_bytes),
+      window_frames_(window_frames) {
     if (assets_ == nullptr) {
         throw std::runtime_error("BreezeTTS speech decoder requires assets");
+    }
+    if (window_frames_ < 0) {
+        throw std::runtime_error("BreezeTTS codec window must be non-negative");
     }
     weights_ = load_weights(
         *assets_,
@@ -1138,6 +1143,9 @@ runtime::AudioBuffer BreezeSpeechDecoderRuntime::decode(const BreezeSpeechCodes 
     if (static_cast<int64_t>(codec_codes.codes.size()) != codec_codes.frames * codec_codes.code_groups) {
         throw std::runtime_error("Breeze speech decoder codec payload size mismatch");
     }
+    if (window_frames_ > 0) {
+        return decode_windowed(codec_codes);
+    }
     std::vector<float> samples;
     samples.reserve(static_cast<size_t>(codec_codes.frames * kDecodeSamplesPerCode));
     for (int64_t start = 0; start < codec_codes.frames; start += kChunkCodes) {
@@ -1154,6 +1162,35 @@ runtime::AudioBuffer BreezeSpeechDecoderRuntime::decode(const BreezeSpeechCodes 
         }
         auto decoded = decode_window_samples(chunk, chunk_frames, context);
         samples.insert(samples.end(), decoded.begin(), decoded.end());
+    }
+    debug::timing_log_scalar("breeze_tts.speech_decoder.total_ms", engine::debug::elapsed_ms(total_start, Clock::now()));
+    return runtime::AudioBuffer{kSampleRate, 1, std::move(samples)};
+}
+
+// One graph of kLeftContextFrames + window_frames_ serves every window, the
+// first one included: causal attention and convolutions make its right padding
+// independent of the valid samples. Like the 300-frame chunks above, a window
+// sees only kLeftContextFrames of what came before it.
+runtime::AudioBuffer BreezeSpeechDecoderRuntime::decode_windowed(const BreezeSpeechCodes & codec_codes) const {
+    const auto total_start = Clock::now();
+    const int64_t capacity = kLeftContextFrames + window_frames_;
+    const int threads = std::max(1, execution_context_->config().threads);
+    if (stream_graph_ == nullptr || !stream_graph_->matches(*weights_, capacity, execution_context_->backend(), threads)) {
+        stream_graph_.reset();
+        stream_graph_ = std::make_unique<BreezeSpeechDecoderGraph>(
+            weights_, capacity, *execution_context_, *constants_, graph_arena_bytes_, allow_flash_attention_);
+    }
+    const int64_t groups = codec_codes.code_groups;
+    std::vector<float> samples;
+    samples.reserve(static_cast<size_t>(codec_codes.frames * kDecodeSamplesPerCode));
+    for (int64_t start = 0; start < codec_codes.frames; start += window_frames_) {
+        const int64_t context = std::min(kLeftContextFrames, start);
+        const int64_t count = std::min(window_frames_, codec_codes.frames - start);
+        const auto * window = codec_codes.codes.data() + (start - context) * groups;
+        const auto decoded = stream_graph_->run(window, static_cast<size_t>((context + count) * groups));
+        samples.insert(samples.end(),
+            decoded.begin() + static_cast<std::ptrdiff_t>(context * kDecodeSamplesPerCode),
+            decoded.begin() + static_cast<std::ptrdiff_t>((context + count) * kDecodeSamplesPerCode));
     }
     debug::timing_log_scalar("breeze_tts.speech_decoder.total_ms", engine::debug::elapsed_ms(total_start, Clock::now()));
     return runtime::AudioBuffer{kSampleRate, 1, std::move(samples)};

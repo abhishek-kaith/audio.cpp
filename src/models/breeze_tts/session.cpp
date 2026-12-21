@@ -133,7 +133,8 @@ void validate_session_options(
                              "breeze_tts.perf_mode", "breeze_tts.fused_depth",
                              "breeze_tts.direct_prefill", "breeze_tts.skip_cache_round",
                              "breeze_tts.round_bf16_fusion", "breeze_tts.batched_cfg",
-                             "breeze_tts.gpu_layers", "breeze_tts.text_on_host"}) {
+                             "breeze_tts.gpu_layers", "breeze_tts.text_on_host",
+                             "breeze_tts.codec_window_frames"}) {
         if (contract.session_option_keys.find(key) == contract.session_option_keys.end()) {
             validation_options.options.erase(key);
         }
@@ -187,6 +188,10 @@ BreezePlacement placement_from_options(const runtime::SessionOptions & options) 
     }
     if (const auto value = runtime::find_option(options.options, {"breeze_tts.text_on_host"})) {
         placement.text_on_host = runtime::parse_bool_option(*value, "breeze_tts.text_on_host");
+    }
+    placement.codec_window_frames = runtime::parse_i64_option(options.options, {"breeze_tts.codec_window_frames"});
+    if (placement.codec_window_frames.has_value() && *placement.codec_window_frames < 0) {
+        throw std::runtime_error("breeze_tts.codec_window_frames must be non-negative");
     }
     return placement;
 }

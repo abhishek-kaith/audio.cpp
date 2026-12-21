@@ -475,6 +475,21 @@ bool text_on_host(const core::ExecutionContext & execution, const BreezePlacemen
            placement.text_on_host.value_or(placement.gpu_layers.has_value());
 }
 
+// 5.1 s at 12.5 frames per second: one codec graph of 89 frames with its left
+// context, about 0.7 GiB on CUDA, where a 300-frame chunk takes 2.3 GiB.
+constexpr int64_t kSmallGpuCodecWindowFrames = 64;
+
+int64_t codec_window_frames(const core::ExecutionContext & execution, const BreezePlacement & placement) {
+    if (placement.codec_window_frames.has_value()) {
+        if (*placement.codec_window_frames < 0) {
+            throw std::runtime_error("breeze_tts.codec_window_frames must be non-negative");
+        }
+        return *placement.codec_window_frames;
+    }
+    return placement.gpu_layers.has_value() && !core::is_host_backend(execution.backend())
+        ? kSmallGpuCodecWindowFrames : 0;
+}
+
 // The CPU backend that runs whatever the placement keeps in host memory.
 std::unique_ptr<core::ExecutionContext> host_execution_for(
     const BreezeTTSConfig & config,
@@ -1306,6 +1321,8 @@ struct BreezeGeneratorRuntime::Impl {
             storage_type,
             storage_type,
             attention_preference);
+        const int64_t codec_window = codec_window_frames(execution, placement);
+        engine::debug::trace_log_scalar("breeze_tts.codec_window_frames", codec_window);
         speech_decoder = std::make_unique<BreezeSpeechDecoderRuntime>(
             this->assets,
             execution,
@@ -1313,7 +1330,8 @@ struct BreezeGeneratorRuntime::Impl {
             weight_context_bytes,
             storage_type,
             storage_type,
-            attention_preference);
+            attention_preference,
+            codec_window);
         depth_first_embed_staging_.assign(static_cast<size_t>(config.depth_hidden_size), 0.0F);
         depth_projected_pair_staging_.assign(static_cast<size_t>(2 * config.depth_hidden_size), 0.0F);
         depth_prefill_staging_.assign(static_cast<size_t>(4 * config.depth_hidden_size), 0.0F);

@@ -63,6 +63,11 @@ struct BreezePlacement {
     // The text encoder and its embedding table in host memory; unset follows
     // whether gpu_layers is set.
     std::optional<bool> text_on_host;
+    // Offline codec decode in windows of this many frames, so its memory no
+    // longer grows with the take (zero: up to 300 frames at once). Unset is 64
+    // when gpu_layers is set on a device, else zero; a value applies on every
+    // backend.
+    std::optional<int64_t> codec_window_frames;
 };
 
 class BreezeGeneratorRuntime {
