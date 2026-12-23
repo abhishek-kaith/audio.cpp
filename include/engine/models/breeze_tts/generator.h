@@ -72,6 +72,9 @@ struct BreezePlacement {
     // The frames before each window after the first that it decodes as context
     // and drops; unset is the reference's 25.
     std::optional<int64_t> codec_window_context_frames;
+    // In a batch, each line's audio is decoded the moment the line ends rather
+    // than after them all: the codec's memory is then held beside the backbone's.
+    bool batch_decode_as_lines_end = false;
 };
 
 class BreezeGeneratorRuntime {

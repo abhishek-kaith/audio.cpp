@@ -106,6 +106,9 @@ audiocpp_cli \
 | `breeze_tts.skip_cache_round` | `true`, `false` | `true` | Skips the identity bf16 re-rounding of the F16 KV cache. |
 | `breeze_tts.round_bf16_fusion` | `true`, `false` | `false` | On CUDA, fold the bf16 activation rounding into the RMS-norm, add and SwiGLU kernels that produce it. Output is bit-identical; it only saves kernel launches. Other models are unaffected. |
 | `breeze_tts.batched_cfg` | `true`, `false` | `false` | Decode both CFG backbone branches as one batch-2 step on CUDA. |
+| `breeze_tts.reference_cache_dir` | folder | none | Keeps each reference's codes in a file there, so a voice is encoded once, not once a session. |
+| `breeze_tts.batch_lines` | integer > 0 | `8` | Lines of a batch request spoken side by side. |
+| `breeze_tts.batch_decode_as_lines_end` | `true`, `false` | `false` | Gives each line of a batch its audio the moment it ends, not after them all; the codec's memory is then held beside the backbone's. |
 | `breeze_tts.gpu_layers` | integer >= 0 | all layers | Backbone layers kept on the GPU; see [GPU and CPU layers](#gpu-and-cpu-layers). |
 | `breeze_tts.text_on_host` | `true`, `false` | `true` with `gpu_layers`, else `false` | Text encoder and its embedding table in RAM; see [GPU and CPU layers](#gpu-and-cpu-layers). |
 | `breeze_tts.codec_window_frames` | integer >= 0 | `64` with `gpu_layers`, else `0` | Offline codec decode in windows of this many frames; see [GPU and CPU layers](#gpu-and-cpu-layers). |

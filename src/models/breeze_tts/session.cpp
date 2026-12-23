@@ -11,8 +11,13 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <iterator>
 #include <limits>
+#include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -135,7 +140,8 @@ void validate_session_options(
                              "breeze_tts.direct_prefill", "breeze_tts.skip_cache_round",
                              "breeze_tts.round_bf16_fusion", "breeze_tts.batched_cfg",
                              "breeze_tts.gpu_layers", "breeze_tts.text_on_host",
-                             "breeze_tts.batch_lines",
+                             "breeze_tts.batch_lines", "breeze_tts.batch_decode_as_lines_end",
+                             "breeze_tts.reference_cache_dir",
                              "breeze_tts.codec_window_frames", "breeze_tts.codec_window_context_frames"}) {
         if (contract.session_option_keys.find(key) == contract.session_option_keys.end()) {
             validation_options.options.erase(key);
@@ -200,6 +206,10 @@ BreezePlacement placement_from_options(const runtime::SessionOptions & options) 
     if (placement.codec_window_context_frames.has_value() && *placement.codec_window_context_frames < 0) {
         throw std::runtime_error("breeze_tts.codec_window_context_frames must be non-negative");
     }
+    if (const auto value = runtime::find_option(options.options, {"breeze_tts.batch_decode_as_lines_end"})) {
+        placement.batch_decode_as_lines_end =
+            runtime::parse_bool_option(*value, "breeze_tts.batch_decode_as_lines_end");
+    }
     return placement;
 }
 
@@ -220,6 +230,73 @@ uint64_t hash_audio_samples(const runtime::AudioBuffer & audio) {
         hash = fnv1a_mix(hash, &bits, sizeof(bits));
     }
     return hash;
+}
+
+// A reference's codes kept between sessions: its frames and code groups, then the codes.
+constexpr char kReferenceMagic[8] = {'B', 'R', 'Z', 'R', 'E', 'F', '0', '1'};
+
+std::string reference_file_name(const runtime::AudioBuffer & audio, uint64_t sample_hash) {
+    std::ostringstream name;
+    name << std::hex << std::setw(16) << std::setfill('0') << sample_hash << std::dec << '-' << audio.samples.size()
+         << '-' << audio.sample_rate << '-' << audio.channels << ".codes";
+    return name.str();
+}
+
+// Nothing for a file that is missing, cut short or not what this model's codec gives.
+std::optional<BreezeSpeechCodes> read_reference_codes(
+    const std::filesystem::path & path,
+    int64_t code_groups,
+    int64_t vocab_size) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    if (!in) {
+        return std::nullopt;
+    }
+    const auto size = static_cast<int64_t>(in.tellg());
+    in.seekg(0);
+    char magic[sizeof(kReferenceMagic)];
+    BreezeSpeechCodes codes;
+    in.read(magic, sizeof(magic));
+    in.read(reinterpret_cast<char *>(&codes.frames), sizeof(codes.frames));
+    in.read(reinterpret_cast<char *>(&codes.code_groups), sizeof(codes.code_groups));
+    const auto head = static_cast<int64_t>(sizeof(magic) + sizeof(codes.frames) + sizeof(codes.code_groups));
+    if (!in || std::memcmp(magic, kReferenceMagic, sizeof(magic)) != 0 || codes.code_groups != code_groups ||
+        codes.frames <= 0 || codes.frames > size ||
+        size != head + codes.frames * codes.code_groups * static_cast<int64_t>(sizeof(int32_t))) {
+        return std::nullopt;
+    }
+    codes.codes.resize(static_cast<size_t>(codes.frames * codes.code_groups));
+    in.read(reinterpret_cast<char *>(codes.codes.data()),
+            static_cast<std::streamsize>(codes.codes.size() * sizeof(int32_t)));
+    const bool known = std::all_of(codes.codes.begin(), codes.codes.end(), [&](int32_t code) {
+        return code >= 0 && code < vocab_size;
+    });
+    if (!in || !known) {
+        return std::nullopt;
+    }
+    return codes;
+}
+
+// Whole or not at all; a folder that can't be written only means encoding again next time.
+void write_reference_codes(const std::filesystem::path & path, const BreezeSpeechCodes & codes) {
+    std::error_code error;
+    std::filesystem::create_directories(path.parent_path(), error);
+    auto part = path;
+    part += ".part";
+    {
+        std::ofstream out(part, std::ios::binary | std::ios::trunc);
+        out.write(kReferenceMagic, sizeof(kReferenceMagic));
+        out.write(reinterpret_cast<const char *>(&codes.frames), sizeof(codes.frames));
+        out.write(reinterpret_cast<const char *>(&codes.code_groups), sizeof(codes.code_groups));
+        out.write(reinterpret_cast<const char *>(codes.codes.data()),
+                  static_cast<std::streamsize>(codes.codes.size() * sizeof(int32_t)));
+        if (!out) {
+            engine::debug::trace_log_scalar("breeze_tts.reference_cache.write_failed", 1);
+            out.close();
+            std::filesystem::remove(part, error);
+            return;
+        }
+    }
+    std::filesystem::rename(part, path, error);
 }
 
 std::unique_ptr<runtime::IVoiceTaskSession> create_breeze_tts_session(
@@ -248,6 +325,9 @@ BreezeTTSSession::BreezeTTSSession(
             throw std::runtime_error("BreezeTTS batch_lines must be positive");
         }
         batch_lines_ = static_cast<size_t>(*lines);
+    }
+    if (const auto dir = runtime::find_option(options.options, {"breeze_tts.reference_cache_dir"})) {
+        reference_cache_dir_ = std::filesystem::path(*dir);
     }
     if (task_.task != runtime::VoiceTaskKind::Tts &&
         task_.task != runtime::VoiceTaskKind::VoiceCloning &&
@@ -324,7 +404,18 @@ BreezeSpeechCodes BreezeTTSSession::resolve_reference_codes(const runtime::Audio
     }
     const auto start = std::chrono::steady_clock::now();
     ReferenceCacheEntry entry;
-    entry.codes = generator_->encode_reference(audio);
+    const auto kept = reference_cache_dir_.empty()
+        ? std::filesystem::path()
+        : reference_cache_dir_ / reference_file_name(audio, key.sample_hash);
+    const auto groups = assets_->config.num_codebooks;
+    if (auto codes = kept.empty() ? std::nullopt : read_reference_codes(kept, groups, assets_->config.vocab_size)) {
+        entry.codes = std::move(*codes);
+    } else {
+        entry.codes = generator_->encode_reference(audio);
+        if (!kept.empty()) {
+            write_reference_codes(kept, entry.codes);
+        }
+    }
     engine::debug::trace_log_scalar("breeze_tts.reference.frames", entry.codes.frames);
     engine::debug::trace_log_scalar("breeze_tts.reference.codebooks", entry.codes.code_groups);
     if (reference_cache_.capacity() == 0) {

@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <chrono>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -77,6 +78,8 @@ private:
     engine::runtime::CacheSlots<ReferenceCacheKey, ReferenceCacheEntry, ReferenceCacheKeyEqual> reference_cache_;
     std::optional<ReferenceCacheEntry> uncached_reference_;
     size_t batch_lines_ = 8;
+    // Where reference codes are kept between sessions; empty keeps none.
+    std::filesystem::path reference_cache_dir_;
 };
 
 }  // namespace engine::models::breeze_tts

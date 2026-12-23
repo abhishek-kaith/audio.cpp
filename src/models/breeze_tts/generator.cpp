@@ -1367,6 +1367,7 @@ struct BreezeGeneratorRuntime::Impl {
             storage_type,
             storage_type,
             attention_preference);
+        batch_decode_as_lines_end = placement.batch_decode_as_lines_end;
         const int64_t codec_window = codec_window_frames(execution, placement);
         const int64_t codec_window_context = codec_window_context_frames(placement);
         engine::debug::trace_log_scalar("breeze_tts.codec_window_frames", codec_window);
@@ -2208,7 +2209,24 @@ struct BreezeGeneratorRuntime::Impl {
         double prefill_ms = 0.0;
         double backbone_ms = 0.0;
         double depth_ms = 0.0;
+        double codec_ms = 0.0;
         int64_t frames_run = 0;
+        const auto decode_line = [&](size_t i) {
+            codec_ms += engine::debug::measure_ms([&] {
+                BreezeSpeechCodes codes;
+                codes.code_groups = config.num_codebooks;
+                codes.frames = static_cast<int64_t>(lines[i].codes.size()) / config.num_codebooks;
+                codes.codes = std::move(lines[i].codes);
+                runtime::AudioBuffer audio;
+                if (codes.frames > 0) {
+                    audio = speech_decoder->decode(codes);
+                    for (float & sample : audio.samples) {
+                        sample = std::clamp(sample, -1.0F, 1.0F);
+                    }
+                }
+                on_audio(i, std::move(audio));
+            });
+        };
         const auto ar_start = Clock::now();
         // The line each place speaks, or none; every place's conditional lane comes
         // first, then their second ones.
@@ -2272,6 +2290,9 @@ struct BreezeGeneratorRuntime::Impl {
                         first_tokens[place] = *token;
                         any = true;
                         break;
+                    }
+                    if (batch_decode_as_lines_end) {
+                        decode_line(*speaking[place]);
                     }
                     if (next == count) {
                         speaking[place].reset();
@@ -2355,29 +2376,17 @@ struct BreezeGeneratorRuntime::Impl {
         engine::debug::timing_log_scalar("breeze_tts.batch.ar_ms", engine::debug::elapsed_ms(ar_start));
         // The codec's memory comes after the backbone's is given back: a small GPU doesn't hold both.
         backbone_cond->release_runtime_graphs();
-        const auto codec_start = Clock::now();
         // Lines of about one length share a decoder graph.
-        std::vector<size_t> by_length(count);
+        std::vector<size_t> by_length(batch_decode_as_lines_end ? 0 : count);
         std::iota(by_length.begin(), by_length.end(), size_t{0});
         std::stable_sort(by_length.begin(), by_length.end(), [&](size_t a, size_t b) {
             return lines[a].codes.size() > lines[b].codes.size();
         });
         for (const size_t i : by_length) {
-            BreezeSpeechCodes codes;
-            codes.code_groups = config.num_codebooks;
-            codes.frames = static_cast<int64_t>(lines[i].codes.size()) / config.num_codebooks;
-            codes.codes = std::move(lines[i].codes);
-            runtime::AudioBuffer audio;
-            if (codes.frames > 0) {
-                audio = speech_decoder->decode(codes);
-                for (float & sample : audio.samples) {
-                    sample = std::clamp(sample, -1.0F, 1.0F);
-                }
-            }
-            on_audio(i, std::move(audio));
+            decode_line(i);
         }
         speech_decoder->release_runtime_graphs();
-        engine::debug::timing_log_scalar("breeze_tts.batch.codec_ms", engine::debug::elapsed_ms(codec_start));
+        engine::debug::timing_log_scalar("breeze_tts.batch.codec_ms", codec_ms);
     }
 
     std::shared_ptr<const BreezeTTSAssets> assets;
@@ -2397,6 +2406,7 @@ struct BreezeGeneratorRuntime::Impl {
     std::unique_ptr<BreezeDepthProjectionRuntime> depth_projection;
     std::unique_ptr<BreezeFusedDepthRuntime> fused_depth;
     bool direct_prefill = false;
+    bool batch_decode_as_lines_end = false;
     std::unique_ptr<BreezeSpeechEncoderRuntime> speech_encoder;
     std::unique_ptr<BreezeSpeechDecoderRuntime> speech_decoder;
     runtime::StreamingAudioController<int32_t> stream_audio_;
