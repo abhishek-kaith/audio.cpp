@@ -49,6 +49,8 @@ constexpr int64_t kSampleRate = 24000;
 constexpr int64_t kDecodeSamplesPerCode = 1920;
 constexpr int64_t kChunkCodes = 300;
 constexpr int64_t kLeftContextCodes = 25;
+// Windowed decodes round their graph up to this many frames, so lines of about one length share it.
+constexpr int64_t kWindowGraphStep = 16;
 constexpr std::array<int64_t, 2> kStrixHaloCachedChunkFrames{300, 105};
 #if defined(ENGINE_HIP_STRIX_HALO_OPTIMIZATIONS)
 constexpr bool kStrixHaloGraphCacheEnabled = true;
@@ -1178,17 +1180,23 @@ runtime::AudioBuffer BreezeSpeechDecoderRuntime::decode_windowed(const BreezeSpe
     const auto total_start = Clock::now();
     const int64_t capacity = window_context_frames_ + window_frames_;
     const int threads = std::max(1, execution_context_->config().threads);
-    if (stream_graph_ == nullptr || !stream_graph_->matches(*weights_, capacity, execution_context_->backend(), threads)) {
-        stream_graph_.reset();
-        stream_graph_ = std::make_unique<BreezeSpeechDecoderGraph>(
-            weights_, capacity, *execution_context_, *constants_, graph_arena_bytes_, allow_flash_attention_);
-    }
     const int64_t groups = codec_codes.code_groups;
     std::vector<float> samples;
     samples.reserve(static_cast<size_t>(codec_codes.frames * kDecodeSamplesPerCode));
-    for (int64_t start = 0; start < codec_codes.frames; start += window_frames_) {
+    int64_t count = 0;
+    for (int64_t start = 0; start < codec_codes.frames; start += count) {
+        // The first window has nothing before it, so all of it is new.
         const int64_t context = std::min(window_context_frames_, start);
-        const int64_t count = std::min(window_frames_, codec_codes.frames - start);
+        count = std::min(capacity - context, codec_codes.frames - start);
+        // Causal, so the padding after a window changes nothing in it: only as much as rounding needs.
+        const int64_t steps = (context + count + kWindowGraphStep - 1) / kWindowGraphStep;
+        const int64_t graph_frames = std::min(capacity, steps * kWindowGraphStep);
+        if (stream_graph_ == nullptr ||
+            !stream_graph_->matches(*weights_, graph_frames, execution_context_->backend(), threads)) {
+            stream_graph_.reset();
+            stream_graph_ = std::make_unique<BreezeSpeechDecoderGraph>(
+                weights_, graph_frames, *execution_context_, *constants_, graph_arena_bytes_, allow_flash_attention_);
+        }
         const auto * window = codec_codes.codes.data() + (start - context) * groups;
         const auto decoded = stream_graph_->run(window, static_cast<size_t>((context + count) * groups));
         samples.insert(samples.end(),

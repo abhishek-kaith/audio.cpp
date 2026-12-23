@@ -45,7 +45,8 @@ public:
 
     // Decodes up to 300 frames per graph, as the reference does. With
     // window_frames, it decodes that many frames per graph instead, each after
-    // the first with window_context_frames of context, through one graph.
+    // the first with window_context_frames of context; the first takes the
+    // context's room too, and a graph is no longer than its window needs.
     runtime::AudioBuffer decode(const BreezeSpeechCodes & codec_codes) const;
     static constexpr int64_t kLeftContextFrames = 25;
     runtime::AudioBuffer decode_stream_chunk(

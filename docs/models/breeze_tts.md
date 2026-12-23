@@ -213,8 +213,9 @@ The offline codec decode needs GPU memory for the whole chunk it decodes, about
 7.7 MiB per frame (97 MiB per second of audio): 2.3 GiB for the reference's
 300-frame chunks. `codec_window_frames=N` decodes `N` frames at a time instead,
 each after the first with `codec_window_context_frames=C` frames of left context
-(25 unless given, as the reference's chunks have), through one graph of `N + C`
-frames that every window and take reuses: 64 frames (5.1 s) with 25 of context
+(25 unless given, as the reference's chunks have), the first taking all `N + C`.
+A graph is as long as its window needs, up to `N + C` frames in steps of 16, and
+is reused while lines of about that length follow: 64 frames (5.1 s) with 25 of context
 take about 0.7 GiB, 32 frames about 0.45 GiB, at `C / N` more codec compute. On
 an RTX 3050 with `gpu_layers=0`, a 28 s line peaked at 3.46 GB with 0 and 1.87 GB
 with 64. Setting `gpu_layers` makes it 64 unless it is given; 0 keeps the

@@ -2356,7 +2356,13 @@ struct BreezeGeneratorRuntime::Impl {
         // The codec's memory comes after the backbone's is given back: a small GPU doesn't hold both.
         backbone_cond->release_runtime_graphs();
         const auto codec_start = Clock::now();
-        for (size_t i = 0; i < count; ++i) {
+        // Lines of about one length share a decoder graph.
+        std::vector<size_t> by_length(count);
+        std::iota(by_length.begin(), by_length.end(), size_t{0});
+        std::stable_sort(by_length.begin(), by_length.end(), [&](size_t a, size_t b) {
+            return lines[a].codes.size() > lines[b].codes.size();
+        });
+        for (const size_t i : by_length) {
             BreezeSpeechCodes codes;
             codes.code_groups = config.num_codebooks;
             codes.frames = static_cast<int64_t>(lines[i].codes.size()) / config.num_codebooks;
