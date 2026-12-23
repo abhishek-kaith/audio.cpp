@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <map>
 #include <stdexcept>
 #include <utility>
 
@@ -277,11 +278,18 @@ struct BreezeT5Gemma2TextEncoderRuntime::Impl {
         if (tokens <= 0) {
             throw std::runtime_error("BreezeTTS text encoder requires non-empty input");
         }
+        if (const auto known = encoded.find(input_ids); known != encoded.end()) {
+            return known->second;
+        }
         if (graph == nullptr || graph->tokens != tokens) {
             graph = std::make_unique<Graph>(execution, host_backend, graph_arena_bytes, assets->config, weights, tokens);
         }
         auto out = graph->run(input_ids);
         engine::debug::timing_log_scalar("breeze_tts.text_encoder.total_ms", engine::debug::elapsed_ms(start));
+        if (encoded.size() >= kEncodedTexts) {
+            encoded.clear();
+        }
+        encoded.emplace(input_ids, out);
         return out;
     }
 
@@ -295,6 +303,9 @@ struct BreezeT5Gemma2TextEncoderRuntime::Impl {
     size_t graph_arena_bytes = 0;
     std::shared_ptr<const BreezeT5Gemma2TextWeights> weights;
     std::unique_ptr<Graph> graph;
+    // A voice's reference text comes with every line it speaks, and with each guided line's second prompt.
+    static constexpr size_t kEncodedTexts = 256;
+    std::map<std::vector<int32_t>, BreezeProjectedText> encoded;
 };
 
 BreezeT5Gemma2TextEncoderRuntime::BreezeT5Gemma2TextEncoderRuntime(
