@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 
@@ -134,6 +135,7 @@ void validate_session_options(
                              "breeze_tts.direct_prefill", "breeze_tts.skip_cache_round",
                              "breeze_tts.round_bf16_fusion", "breeze_tts.batched_cfg",
                              "breeze_tts.gpu_layers", "breeze_tts.text_on_host",
+                             "breeze_tts.batch_lines",
                              "breeze_tts.codec_window_frames", "breeze_tts.codec_window_context_frames"}) {
         if (contract.session_option_keys.find(key) == contract.session_option_keys.end()) {
             validation_options.options.erase(key);
@@ -241,6 +243,12 @@ BreezeTTSSession::BreezeTTSSession(
       contract_(require_contract(std::move(contract))),
       reference_cache_(reference_cache_slots_from_options(options)) {
     validate_session_options(options, *contract_);
+    if (const auto lines = runtime::parse_i64_option(options.options, {"breeze_tts.batch_lines"})) {
+        if (*lines <= 0) {
+            throw std::runtime_error("BreezeTTS batch_lines must be positive");
+        }
+        batch_lines_ = static_cast<size_t>(*lines);
+    }
     if (task_.task != runtime::VoiceTaskKind::Tts &&
         task_.task != runtime::VoiceTaskKind::VoiceCloning &&
         task_.task != runtime::VoiceTaskKind::VoiceDesign) {
@@ -380,6 +388,78 @@ runtime::TaskResult BreezeTTSSession::run(const runtime::TaskRequest & request) 
     result.audio_output = std::move(merged);
     engine::debug::timing_log_scalar("session.wall_ms", engine::debug::elapsed_ms(wall_start));
     return result;
+}
+
+std::vector<runtime::TaskResult> BreezeTTSSession::run_batch(const std::vector<runtime::TaskRequest> & requests) {
+    std::vector<runtime::TaskResult> results(requests.size());
+    run_batch(requests, [&](size_t index, runtime::TaskResult result) { results[index] = std::move(result); });
+    return results;
+}
+
+void BreezeTTSSession::run_batch(
+    const std::vector<runtime::TaskRequest> & requests,
+    const ResultCallback & on_result) {
+    require_prepared("BreezeTTS run_batch");
+    if (task_.mode != runtime::RunMode::Offline) {
+        throw std::runtime_error("BreezeTTS run_batch requires an offline session");
+    }
+    struct Line {
+        size_t index;
+        BreezeGenerationRequest generation;
+    };
+    std::vector<Line> lines;
+    std::vector<size_t> alone;
+    for (size_t index = 0; index < requests.size(); ++index) {
+        const auto & request = requests[index];
+        validate_request_options(request.options, *contract_);
+        if (!request.text_input.has_value() || request.text_input->text.empty()) {
+            throw std::runtime_error("BreezeTTS requires text input");
+        }
+        const auto chunks = split_request(request);
+        if (chunks.size() != 1) {
+            alone.push_back(index);
+            continue;
+        }
+        std::optional<BreezeSpeechCodes> codes;
+        if (request.voice.has_value() && request.voice->speaker.has_value() &&
+            request.voice->speaker->audio.has_value()) {
+            codes = resolve_reference_codes(*request.voice->speaker->audio);
+        }
+        lines.push_back({index, build_generation_request(chunks.front(), codes, 0)});
+    }
+    // Lines decoded together share these; within them, lines of a like length end together.
+    const auto together = [](const BreezeGenerationRequest & line) {
+        return std::make_tuple(line.guidance_scale, line.depth_temperature, line.top_k, line.top_p);
+    };
+    std::stable_sort(lines.begin(), lines.end(), [&](const Line & a, const Line & b) {
+        const auto left = together(a.generation);
+        const auto right = together(b.generation);
+        return left != right ? left < right : a.generation.text.size() > b.generation.text.size();
+    });
+    for (size_t begin = 0; begin < lines.size();) {
+        size_t end = begin + 1;
+        while (end < lines.size() && end - begin < batch_lines_ &&
+               together(lines[end].generation) == together(lines[begin].generation)) {
+            ++end;
+        }
+        if (end - begin == 1) {
+            alone.push_back(lines[begin].index);
+        } else {
+            std::vector<BreezeGenerationRequest> group;
+            for (size_t i = begin; i < end; ++i) {
+                group.push_back(std::move(lines[i].generation));
+            }
+            generator_->generate_batch(group, [&](size_t i, runtime::AudioBuffer audio) {
+                runtime::TaskResult result;
+                result.audio_output = std::move(audio);
+                on_result(lines[begin + i].index, std::move(result));
+            });
+        }
+        begin = end;
+    }
+    for (const size_t index : alone) {
+        on_result(index, run(requests[index]));
+    }
 }
 
 runtime::TaskResult BreezeTTSSession::generate_stream(const runtime::TaskRequest & request) {

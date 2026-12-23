@@ -9,6 +9,7 @@
 #include "engine/models/breeze_tts/tokenizer_text.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -90,6 +91,12 @@ public:
     engine::runtime::AudioBuffer generate(
         const BreezeGenerationRequest & request,
         BreezeSpeechCodes * generated_codes = nullptr);
+    // Lines spoken together, handed over as each is decoded (empty when it had no
+    // frames). They share guidance_scale, depth_temperature, top_k and top_p, and
+    // bring their clips as reference_codes; each keeps its own seed.
+    void generate_batch(
+        const std::vector<BreezeGenerationRequest> & requests,
+        const std::function<void(size_t, engine::runtime::AudioBuffer)> & on_audio);
     BreezeSpeechCodes encode_reference(const engine::runtime::AudioBuffer & audio) const;
     engine::runtime::AudioBuffer generate_stream(
         const BreezeGenerationRequest & request,
