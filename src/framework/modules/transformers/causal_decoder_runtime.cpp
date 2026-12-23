@@ -729,6 +729,31 @@ public:
         return results;
     }
 
+    CausalDecoderStepResult prefill_embeddings_into_batched_lane(int64_t lane, const std::vector<float> & prefix) {
+        const int64_t width = config_.decoder.stack.hidden_size;
+        const int64_t steps = static_cast<int64_t>(prefix.size()) / width;
+        if (batched_decode_graph_ == nullptr || batched_decode_input_kind_ != InputKind::Embedding ||
+            !batched_decode_variable_positions_ || lane < 0 || lane >= batched_decode_batch_size_ ||
+            cache_lane_prefills_.size() != static_cast<size_t>(batched_decode_batch_size_)) {
+            throw std::runtime_error("a lane prefill requires a batched cache prefilled lane by lane");
+        }
+        if (prefix.empty() || static_cast<int64_t>(prefix.size()) % width != 0 || steps > batched_decode_cache_steps_) {
+            throw std::runtime_error("batched cache prefill prefix exceeds cache capacity or is empty");
+        }
+        auto & prefill = cache_lane_prefills_[static_cast<size_t>(lane)];
+        if (!prefill || prefill->steps != steps || !prefill->embedding_input) {
+            prefill.reset();
+            prefill = std::make_unique<CacheLanePrefillGraph>(*this, lane, steps, true);
+        }
+        auto result = prefill->run(prefix);
+        batched_decode_cache_.restart_lane(lane, steps);
+        return result;
+    }
+
+    void idle_batched_lane(int64_t lane) {
+        batched_decode_cache_.restart_lane(lane, 0);
+    }
+
     struct BatchedAttentionGraph {
         Impl & owner;
         std::unique_ptr<ggml_context, GgmlContextDeleter> context;
@@ -2495,6 +2520,15 @@ void CausalDecoderRuntime::start_decode_tokens_batched(
     const runtime::TransformerBatchedKVState & state,
     int64_t required_cache_steps) {
     impl_->start_decode_tokens_batched(state, required_cache_steps);
+}
+
+CausalDecoderStepResult CausalDecoderRuntime::prefill_embeddings_into_batched_lane(
+    int64_t lane, const std::vector<float> & prefix) {
+    return impl_->prefill_embeddings_into_batched_lane(lane, prefix);
+}
+
+void CausalDecoderRuntime::idle_batched_lane(int64_t lane) {
+    impl_->idle_batched_lane(lane);
 }
 
 void CausalDecoderRuntime::start_decode_embeddings_batched(

@@ -427,35 +427,43 @@ void BreezeTTSSession::run_batch(
         }
         lines.push_back({index, build_generation_request(chunks.front(), codes, 0)});
     }
-    // Lines decoded together share these; within them, lines of a like length end together.
+    // What lines spoken together share; a plain line goes with any guidance.
     const auto together = [](const BreezeGenerationRequest & line) {
-        return std::make_tuple(line.guidance_scale, line.depth_temperature, line.top_k, line.top_p);
+        return std::make_tuple(line.depth_temperature, line.top_k, line.top_p);
     };
-    std::stable_sort(lines.begin(), lines.end(), [&](const Line & a, const Line & b) {
-        const auto left = together(a.generation);
-        const auto right = together(b.generation);
-        return left != right ? left < right : a.generation.text.size() > b.generation.text.size();
+    // The longest first, so the last places to empty hold short ones.
+    std::stable_sort(lines.begin(), lines.end(), [](const Line & a, const Line & b) {
+        return a.generation.text.size() > b.generation.text.size();
     });
-    for (size_t begin = 0; begin < lines.size();) {
-        size_t end = begin + 1;
-        while (end < lines.size() && end - begin < batch_lines_ &&
-               together(lines[end].generation) == together(lines[begin].generation)) {
-            ++end;
-        }
-        if (end - begin == 1) {
-            alone.push_back(lines[begin].index);
-        } else {
-            std::vector<BreezeGenerationRequest> group;
-            for (size_t i = begin; i < end; ++i) {
-                group.push_back(std::move(lines[i].generation));
+    while (!lines.empty()) {
+        std::vector<Line> rest;
+        std::vector<size_t> indexes;
+        std::vector<BreezeGenerationRequest> group;
+        std::optional<float> guidance;
+        for (auto & line : lines) {
+            const float scale = line.generation.guidance_scale;
+            const bool fits = group.empty() || (together(line.generation) == together(group.front()) &&
+                                                (scale == 1.0F || !guidance.has_value() || scale == *guidance));
+            if (!fits) {
+                rest.push_back(std::move(line));
+                continue;
             }
-            generator_->generate_batch(group, [&](size_t i, runtime::AudioBuffer audio) {
+            if (scale != 1.0F) {
+                guidance = scale;
+            }
+            indexes.push_back(line.index);
+            group.push_back(std::move(line.generation));
+        }
+        if (group.size() == 1 || batch_lines_ == 1) {
+            alone.insert(alone.end(), indexes.begin(), indexes.end());
+        } else {
+            generator_->generate_batch(group, batch_lines_, [&](size_t i, runtime::AudioBuffer audio) {
                 runtime::TaskResult result;
                 result.audio_output = std::move(audio);
-                on_result(lines[begin + i].index, std::move(result));
+                on_result(indexes[i], std::move(result));
             });
         }
-        begin = end;
+        lines = std::move(rest);
     }
     for (const size_t index : alone) {
         on_result(index, run(requests[index]));

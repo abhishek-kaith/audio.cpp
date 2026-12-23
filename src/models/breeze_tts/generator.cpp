@@ -954,13 +954,14 @@ public:
     std::vector<std::vector<int32_t>> run(
         const std::vector<Line> & lines,
         bool paired,
+        float guidance,
         const sampling::TorchCudaSamplingPolicy & policy) {
         const auto & request = *lines.front().request;
         const auto count = static_cast<int64_t>(lines.size());
         const Key key{
             count,
             paired,
-            paired ? request.guidance_scale : 1.0F,
+            paired ? guidance : 1.0F,
             request.depth_temperature,
             candidates_for(request.top_k),
             request.top_p};
@@ -1581,6 +1582,7 @@ struct BreezeGeneratorRuntime::Impl {
             auto frame = std::move(fused_depth->run(
                 {{cond_hidden.data(), uncond_hidden.data(), first_token, &request, &fallback_rng, offset_blocks}},
                 paired_depth,
+                request.guidance_scale,
                 sampling_policy).front());
             // Advance the torch RNG stream past the depth draws, as the
             // per-codebook sampler would.
@@ -2136,47 +2138,54 @@ struct BreezeGeneratorRuntime::Impl {
         uint64_t call_index = 0;
         uint64_t offset_blocks = 0;
         int64_t steps = 0;
-        bool done = false;
     };
 
-    // Several lines at once, sharing guidance, depth temperature, top_k and top_p:
-    // every step decodes one frame of each in one backbone graph and one depth
-    // graph. A guided line takes two lanes. A finished line's lanes run on, ignored,
-    // until the last one ends, so lines of a like length belong together.
+    // Several lines at once, `width` of them side by side: every step decodes one
+    // frame of each in one backbone graph and one depth graph, and a line that ends
+    // hands its place to the next. They share depth temperature, top_k, top_p and,
+    // those that are guided, their guidance. With a guided line among them each has
+    // two lanes; a plain one has its own prompt in both, which guidance leaves as it is.
     void generate_batch(
         const std::vector<BreezeGenerationRequest> & requests,
+        size_t width,
         const std::function<void(size_t, runtime::AudioBuffer)> & on_audio) {
         const auto & config = assets->config;
         const size_t count = requests.size();
-        const bool use_cfg = requests.front().guidance_scale != 1.0F;
-        std::vector<std::vector<float>> prompts(use_cfg ? 2 * count : count);
-        int64_t capacity = 0;
+        const size_t places = std::min(width, count);
+        const auto guided = std::find_if(requests.begin(), requests.end(), [](const auto & request) {
+            return request.guidance_scale != 1.0F;
+        });
+        const bool paired = guided != requests.end();
+        const float guidance = paired ? guided->guidance_scale : 1.0F;
+        const size_t lanes = paired ? 2 * places : places;
+        const auto hidden_size = static_cast<size_t>(config.hidden_size);
+        std::vector<std::vector<float>> prompts(count);
+        std::vector<std::vector<float>> negatives(paired ? count : 0);
         std::vector<BatchLine> lines(count);
+        int64_t capacity = 0;
         const double prompt_ms = engine::debug::measure_ms([&] {
             for (size_t i = 0; i < count; ++i) {
                 const auto & request = requests[i];
                 const std::vector<int32_t> no_codes;
                 const auto & codes = request.reference_codes.has_value() ? request.reference_codes->codes : no_codes;
                 const int64_t frames = static_cast<int64_t>(codes.size()) / config.num_codebooks;
-                if (codes.empty()) {
-                    prompts[i] = merge_prompt(tokenizer.build_tts_instruction(request.text, request.instruction), codes);
-                    if (use_cfg) {
-                        prompts[count + i] = merge_prompt(tokenizer.build_tts_plain(request.text), codes);
-                    }
-                } else {
-                    if (request.reference_text.empty()) {
-                        throw std::runtime_error("BreezeTTS clone requires reference_text");
-                    }
-                    prompts[i] = merge_prompt(
-                        tokenizer.build_clone(request.text, request.instruction, request.reference_text, frames), codes);
-                    if (use_cfg) {
-                        prompts[count + i] = merge_prompt(
-                            tokenizer.build_clone_negative(request.text, request.reference_text, frames), codes);
-                    }
+                if (!codes.empty() && request.reference_text.empty()) {
+                    throw std::runtime_error("BreezeTTS clone requires reference_text");
                 }
-                const size_t longest = std::max(prompts[i].size(), use_cfg ? prompts[count + i].size() : 0);
-                capacity = std::max(
-                    capacity, static_cast<int64_t>(longest) / config.hidden_size + request.max_tokens);
+                prompts[i] = merge_prompt(
+                    codes.empty()
+                        ? tokenizer.build_tts_instruction(request.text, request.instruction)
+                        : tokenizer.build_clone(request.text, request.instruction, request.reference_text, frames),
+                    codes);
+                if (paired) {
+                    negatives[i] = request.guidance_scale == 1.0F ? prompts[i] : merge_prompt(
+                        codes.empty()
+                            ? tokenizer.build_tts_plain(request.text)
+                            : tokenizer.build_clone_negative(request.text, request.reference_text, frames),
+                        codes);
+                }
+                const size_t longest = std::max(prompts[i].size(), paired ? negatives[i].size() : 0);
+                capacity = std::max(capacity, static_cast<int64_t>(longest / hidden_size) + request.max_tokens);
                 auto & line = lines[i];
                 line.request = &request;
                 line.scratch.reserve_vocab(static_cast<size_t>(config.lm_head_size));
@@ -2196,77 +2205,121 @@ struct BreezeGeneratorRuntime::Impl {
         backbone_cond->release_runtime_graphs();
         backbone_uncond->release_runtime_graphs();
 
-        const auto hidden_size = static_cast<size_t>(config.hidden_size);
-        const size_t lanes = prompts.size();
-        std::vector<float> lane_logits;
-        std::vector<float> lane_hidden;
         double prefill_ms = 0.0;
         double backbone_ms = 0.0;
         double depth_ms = 0.0;
         int64_t frames_run = 0;
         const auto ar_start = Clock::now();
-        prefill_ms = engine::debug::measure_ms([&] {
-            for (auto & lane : backbone_cond->prefill_embeddings_into_batched_decode_cache(prompts, capacity)) {
+        // The line each place speaks, or none; every place's conditional lane comes
+        // first, then their second ones.
+        std::vector<std::optional<size_t>> speaking(places);
+        size_t next = 0;
+        std::vector<float> lane_logits;
+        std::vector<float> lane_hidden;
+        prefill_ms += engine::debug::measure_ms([&] {
+            std::vector<std::vector<float>> first;
+            for (size_t place = 0; place < places; ++place) {
+                speaking[place] = next++;
+                first.push_back(std::move(prompts[*speaking[place]]));
+            }
+            for (size_t place = 0; paired && place < places; ++place) {
+                first.push_back(std::move(negatives[*speaking[place]]));
+            }
+            for (auto & lane : backbone_cond->prefill_embeddings_into_batched_decode_cache(first, capacity)) {
                 lane_logits.insert(lane_logits.end(), lane.logits.begin(), lane.logits.end());
                 lane_hidden.insert(lane_hidden.end(), lane.hidden.begin(), lane.hidden.end());
             }
         });
-        prompts.clear();
+        const size_t vocab = lane_logits.size() / lanes;
+        const auto fill = [&](size_t lane, const std::vector<float> & prompt) {
+            const auto start = backbone_cond->prefill_embeddings_into_batched_lane(static_cast<int64_t>(lane), prompt);
+            std::copy(start.logits.begin(), start.logits.end(), lane_logits.begin() + static_cast<std::ptrdiff_t>(lane * vocab));
+            std::copy(start.hidden.begin(), start.hidden.end(), lane_hidden.begin() + static_cast<std::ptrdiff_t>(lane * hidden_size));
+        };
         std::vector<float> embeddings(lanes * hidden_size, 0.0F);
-        while (true) {
-            const size_t width = lane_logits.size() / lanes;
-            std::vector<int32_t> first_tokens(count, 0);
-            bool any = false;
-            for (size_t i = 0; i < count; ++i) {
-                auto & line = lines[i];
-                while (!line.done) {
-                    if (line.steps >= line.request->max_tokens) {
-                        line.done = true;
-                        break;
-                    }
-                    ++line.steps;
-                    const float * cond = lane_logits.data() + i * width;
-                    std::vector<float> logits(cond, cond + width);
-                    if (use_cfg) {
-                        const float * uncond = lane_logits.data() + (count + i) * width;
-                        for (size_t k = 0; k < width; ++k) {
-                            logits[k] = uncond[k] + line.request->guidance_scale * (cond[k] - uncond[k]);
-                        }
-                    }
-                    suppress_reserved(logits, kCodecCodebookSize, config.vocab_size);
-                    const int32_t token = sample_logits(
-                        std::move(logits), line.history, line.first_options, line.scratch, line.rng,
-                        sampling_policy.cuda_fast_path ? &sampling_policy : nullptr, line.request->seed,
-                        line.call_index, line.offset_blocks, "BreezeTTS semantic sampler");
-                    if (token == config.vocab_size) {
-                        line.done = true;
-                    } else if (token != config.codebook_pad_token_id) {
-                        first_tokens[i] = token;
-                        break;
+        // The line's next first code; none when it has ended.
+        const auto first_code = [&](size_t place, BatchLine & line) -> std::optional<int32_t> {
+            while (line.steps < line.request->max_tokens) {
+                ++line.steps;
+                const float * cond = lane_logits.data() + place * vocab;
+                std::vector<float> logits(cond, cond + vocab);
+                if (line.request->guidance_scale != 1.0F) {
+                    const float * uncond = lane_logits.data() + (places + place) * vocab;
+                    for (size_t k = 0; k < vocab; ++k) {
+                        logits[k] = uncond[k] + line.request->guidance_scale * (cond[k] - uncond[k]);
                     }
                 }
-                any = any || !line.done;
+                suppress_reserved(logits, kCodecCodebookSize, config.vocab_size);
+                const int32_t token = sample_logits(
+                    std::move(logits), line.history, line.first_options, line.scratch, line.rng,
+                    sampling_policy.cuda_fast_path ? &sampling_policy : nullptr, line.request->seed,
+                    line.call_index, line.offset_blocks, "BreezeTTS semantic sampler");
+                if (token == config.vocab_size) {
+                    return std::nullopt;
+                }
+                if (token != config.codebook_pad_token_id) {
+                    return token;
+                }
+            }
+            return std::nullopt;
+        };
+        while (true) {
+            std::vector<int32_t> first_tokens(places, 0);
+            bool any = false;
+            for (size_t place = 0; place < places; ++place) {
+                while (speaking[place].has_value()) {
+                    if (const auto token = first_code(place, lines[*speaking[place]])) {
+                        first_tokens[place] = *token;
+                        any = true;
+                        break;
+                    }
+                    if (next == count) {
+                        speaking[place].reset();
+                        break;
+                    }
+                    speaking[place] = next++;
+                    prefill_ms += engine::debug::measure_ms([&] {
+                        fill(place, prompts[*speaking[place]]);
+                        prompts[*speaking[place]] = {};
+                        if (paired) {
+                            fill(places + place, negatives[*speaking[place]]);
+                            negatives[*speaking[place]] = {};
+                        }
+                    });
+                }
+                if (!speaking[place].has_value()) {
+                    backbone_cond->idle_batched_lane(static_cast<int64_t>(place));
+                    if (paired) {
+                        backbone_cond->idle_batched_lane(static_cast<int64_t>(places + place));
+                    }
+                }
             }
             if (!any) {
                 break;
             }
+            // An empty place draws along with the first line's settings; nothing keeps what it gives.
             std::vector<BreezeFusedDepthRuntime::Line> depth_lines;
-            for (size_t i = 0; i < count; ++i) {
+            std::mt19937 idle_rng;
+            for (size_t place = 0; place < places; ++place) {
+                auto * line = speaking[place].has_value() ? &lines[*speaking[place]] : nullptr;
                 depth_lines.push_back({
-                    lane_hidden.data() + i * hidden_size,
-                    use_cfg ? lane_hidden.data() + (count + i) * hidden_size : nullptr,
-                    first_tokens[i], lines[i].request, &lines[i].rng, lines[i].offset_blocks});
+                    lane_hidden.data() + place * hidden_size,
+                    paired ? lane_hidden.data() + (places + place) * hidden_size : nullptr,
+                    first_tokens[place],
+                    line != nullptr ? line->request : &requests.front(),
+                    line != nullptr ? &line->rng : &idle_rng,
+                    line != nullptr ? line->offset_blocks : 0});
             }
             std::vector<std::vector<int32_t>> frames;
             depth_ms += engine::debug::measure_ms([&] {
-                frames = fused_depth->run(depth_lines, use_cfg, sampling_policy);
+                frames = fused_depth->run(depth_lines, paired, guidance, sampling_policy);
             });
             ++frames_run;
-            for (size_t i = 0; i < count; ++i) {
-                auto & line = lines[i];
-                if (line.done) {
+            for (size_t place = 0; place < places; ++place) {
+                if (!speaking[place].has_value()) {
                     continue;
                 }
+                auto & line = lines[*speaking[place]];
                 for (int64_t codebook = 1; codebook < config.num_codebooks; ++codebook) {
                     ++line.call_index;
                     if (sampling_policy.cuda_fast_path) {
@@ -2274,15 +2327,16 @@ struct BreezeGeneratorRuntime::Impl {
                             static_cast<uint64_t>(config.vocab_size), sampling_policy);
                     }
                 }
-                line.history.push_back(first_tokens[i]);
-                line.codes.insert(line.codes.end(), frames[i].begin(), frames[i].end());
+                line.history.push_back(first_tokens[place]);
+                line.codes.insert(line.codes.end(), frames[place].begin(), frames[place].end());
                 const auto embedded = frame_embedding(
                     weights->audio_embedding, config.num_codebooks * config.vocab_size, config.hidden_size,
-                    config.vocab_size, frames[i]);
-                std::copy(embedded.begin(), embedded.end(), embeddings.begin() + static_cast<std::ptrdiff_t>(i * hidden_size));
-                if (use_cfg) {
+                    config.vocab_size, frames[place]);
+                std::copy(embedded.begin(), embedded.end(),
+                          embeddings.begin() + static_cast<std::ptrdiff_t>(place * hidden_size));
+                if (paired) {
                     std::copy(embedded.begin(), embedded.end(),
-                              embeddings.begin() + static_cast<std::ptrdiff_t>((count + i) * hidden_size));
+                              embeddings.begin() + static_cast<std::ptrdiff_t>((places + place) * hidden_size));
                 }
             }
             backbone_ms += engine::debug::measure_ms([&] {
@@ -2292,12 +2346,14 @@ struct BreezeGeneratorRuntime::Impl {
             });
         }
         engine::debug::timing_log_scalar("breeze_tts.batch.lines", static_cast<int64_t>(count));
+        engine::debug::timing_log_scalar("breeze_tts.batch.places", static_cast<int64_t>(places));
         engine::debug::timing_log_scalar("breeze_tts.batch.frames", frames_run);
         engine::debug::timing_log_scalar("breeze_tts.batch.prompt_ms", prompt_ms);
         engine::debug::timing_log_scalar("breeze_tts.batch.prefill_ms", prefill_ms);
         engine::debug::timing_log_scalar("breeze_tts.batch.backbone_ms", backbone_ms);
         engine::debug::timing_log_scalar("breeze_tts.batch.depth_ms", depth_ms);
         engine::debug::timing_log_scalar("breeze_tts.batch.ar_ms", engine::debug::elapsed_ms(ar_start));
+        // The codec's memory comes after the backbone's is given back: a small GPU doesn't hold both.
         backbone_cond->release_runtime_graphs();
         const auto codec_start = Clock::now();
         for (size_t i = 0; i < count; ++i) {
@@ -2384,8 +2440,9 @@ engine::runtime::AudioBuffer BreezeGeneratorRuntime::generate(
 
 void BreezeGeneratorRuntime::generate_batch(
     const std::vector<BreezeGenerationRequest> & requests,
+    size_t width,
     const std::function<void(size_t, engine::runtime::AudioBuffer)> & on_audio) {
-    impl_->generate_batch(requests, on_audio);
+    impl_->generate_batch(requests, width, on_audio);
 }
 
 BreezeSpeechCodes BreezeGeneratorRuntime::encode_reference(const engine::runtime::AudioBuffer & audio) const {

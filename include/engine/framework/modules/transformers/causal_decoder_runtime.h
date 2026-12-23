@@ -126,6 +126,10 @@ public:
     std::vector<CausalDecoderStepResult> prefill_embeddings_into_batched_decode_cache(
         const std::vector<std::vector<float>> & prefixes,
         int64_t required_cache_steps);
+    // Gives one lane of that cache a new prefix while the others keep theirs.
+    CausalDecoderStepResult prefill_embeddings_into_batched_lane(int64_t lane, const std::vector<float> & prefix);
+    // A lane with nothing left to say: decoded with the rest, it no longer fills the cache.
+    void idle_batched_lane(int64_t lane);
 
     void start_decode_tokens(const runtime::TransformerKVState & state, int64_t required_cache_steps);
     void start_decode_embeddings(const runtime::TransformerKVState & state, int64_t required_cache_steps);
